@@ -14,7 +14,12 @@ Aenderung:
 2) prepper_sdr.py: im Dienstlauf (run) werden os.kill/os.killpg nie auf PID <= 1, eigene PID, Eltern oder die eigene/elterliche
    Prozessgruppe ausgefuehrt (PermissionError + Journalzeile 'sdrKill: ... blockiert'). Journal beim Start: 'sdrKill aktiv:'.
    Nur im Dienstlauf, nicht im Dashboard-Prozess.
+3) flugfunk.py _ice_stand(): Pid-Datei ohne Live-Datei hat nur 4 Felder ("relay 0 0 zeit") - bisher wurde die Zeit als Dateiname gelesen,
+   dadurch passte der Stand nie und jeder Durchlauf rief _ice_aus() (Ausloeser). Jetzt: 4 Felder -> Datei leer, Zeit aus dem letzten Feld.
+   Optional (nur wenn der Anker genau einmal passt).
 Die Pid-Datei wird nicht geloescht und ist nach dem Fix harmlos.
+Live-Pruefung zusaetzlich: 'Start dab' im Journal von prepper-sdr innerhalb von 300 s; fehlt es -> rc 3 OHNE Rollback
+(der alte Stand toetet sich nachweislich selbst, ein Rueckbau wuerde nur die Neustartschleife zurueckbringen).
 
 --nur-guard: nur die Sperre in prepper_sdr.py (flugfunk.py unveraendert), falls der Anker in flugfunk.py nicht passt.
 Basis: prepper_sdr.py 09c24bae.../823506 (nach hubaus), dashboard.py cba07a04.../1478064, flugfunk.py 43a9ab58.../101414, sdr_manager.py 5a26efff.../288008.
