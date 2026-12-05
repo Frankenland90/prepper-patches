@@ -1503,8 +1503,54 @@ def _json(body):
         return {}
 
 
+def _element_mit_id(html, eid):
+    """Element mit id=eid inkl. Inhalt (verschachtelte gleiche Tags zaehlen mit). Sonst leer."""
+    html = str(html or "")
+    m = re.search(r'<([a-zA-Z0-9]+)(?=[^>]*\sid=["\']%s["\'])[^>]*>' % re.escape(eid), html, re.I)
+    if not m:
+        return ""
+    tag = m.group(1)
+    start = m.start()
+    if m.group(0).rstrip().endswith("/>") or tag.lower() in ("img", "input", "br", "hr", "meta", "link"):
+        return html[start:m.end()]
+    tok = re.compile(r"<(/?)%s(\s|/>|>)" % re.escape(tag), re.I)
+    pos, depth = m.end(), 1
+    while depth and pos < len(html):
+        n = tok.search(html, pos)
+        if not n:
+            return html[start:]
+        if n.group(1) == "/":
+            depth -= 1
+            if depth == 0:
+                return html[start:n.end()]
+        elif not n.group(0).rstrip().endswith("/>"):
+            depth += 1
+        pos = n.end()
+    return html[start:pos]
+
+
+def _scripts_mit(html, *woerter):
+    out = []
+    for m in re.finditer(r"<script\b[^>]*>.*?</script>", str(html or ""), re.I | re.S):
+        blk = m.group(0)
+        if any(w in blk for w in woerter):
+            out.append(blk)
+    return "\n".join(out)
+
+
+def _atis_ausschnitt(html):
+    """Nur ATIS-Kachel #atisBox, Wetterzeile #ffWetter und die zugehoerigen Scripts. Nicht ACARS, nicht die ganze Seite."""
+    t = str(html or "")
+    teile = [_element_mit_id(t, "atisBox"), _element_mit_id(t, "ffWetter"),
+             _scripts_mit(t, "atisBox", "atis-js", "atKopf", "atZeile", "atMehr", "ffWetter")]
+    i, j = t.find("<!--atis-->"), t.find("<!--/atis-->")
+    if i >= 0 and j > i:
+        teile.append(t[i:j + len("<!--/atis-->")])
+    return "\n".join(teile)
+
+
 def seite_pruefen(p, body):
-    """/adsb: genau eine ATIS-Kachel, nach dem Datalink-Block, kein Rohtext. -> (fehler, info)"""
+    """/adsb: genau eine ATIS-Kachel, nach dem Datalink-Block; kein ATIS-Rohtext in #atisBox/#ffWetter. ACARS bleibt unveraendert. -> (fehler, info)"""
     t = body.decode("utf-8", "replace") if isinstance(body, bytes) else str(body)
     fehler, info = [], []
     if p == "/adsb":
@@ -1520,8 +1566,8 @@ def seite_pruefen(p, body):
                 fehler.append("/adsb: ATIS-Kachel steht vor dem Datalink-Block")
             if 'data-zi="adsb.atis"' not in t:
                 info.append("    Hinweis: ATIS-Kachel noch ohne Zusatzinfo-Markierung (data-zi)")
-        if "Rohtext" in t:
-            fehler.append("/adsb enthaelt 'Rohtext'")
+        if "Rohtext" in _atis_ausschnitt(t):
+            fehler.append("/adsb ATIS-Anzeige (#atisBox/#ffWetter) enthaelt 'Rohtext'")
     elif p == "/" and ("atisBox" in t or "data-zi=" in t):
         fehler.append("Lage-Seite veraendert (ATIS/Zusatzinfo)")
     return fehler, info
@@ -1970,19 +2016,25 @@ def fenster_setzen(root, an, mitte=None, squelch=None, dry=False):
         if not (-60 <= int(squelch) <= -5):
             raise Stop("STOP --squelch ausserhalb -60 bis -5 dBFS")
         neu["flugfunk_atis_squelch_dbfs"] = int(squelch)
+    live = False
+    try:
+        live = os.path.abspath(root) == os.path.abspath(BASIS)
+    except Exception:
+        live = False
+    ort = "Live %s" % pfad if live else "Testordner %s (nicht die Live-Datei)" % pfad
     if neu == doc:
-        print("schon so gesetzt, nichts zu tun")
+        print("schon so gesetzt, nichts zu tun (%s)" % ort)
         return 0
     text = json.dumps(neu, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
     if dry:
-        print("dry-run: wuerde in sdr_config.json setzen: flugfunk_atis_fenster=%s%s%s" % (
-            an, "" if mitte is None else ", Mitte %s" % mitte, "" if squelch is None else ", Pegel %s" % squelch))
+        print("dry-run (%s): wuerde flugfunk_atis_fenster=%s%s%s setzen" % (
+            ort, an, "" if mitte is None else ", Mitte %s" % mitte, "" if squelch is None else ", Pegel %s" % squelch))
         return 0
     bak = sichern(pfad, stempel())
     schreibe(pfad, text.encode("utf-8"))
     print("Backup", bak)
-    print("sdr_config.json gesetzt: flugfunk_atis_fenster=%s%s%s (wirkt beim naechsten Durchgang, kein Neustart noetig)" % (
-        an, "" if mitte is None else ", Mitte %s MHz" % mitte, "" if squelch is None else ", Pegel %s dBFS" % squelch))
+    print("sdr_config.json gesetzt (%s): flugfunk_atis_fenster=%s%s%s (wirkt beim naechsten Durchgang, kein Neustart noetig)" % (
+        ort, an, "" if mitte is None else ", Mitte %s MHz" % mitte, "" if squelch is None else ", Pegel %s dBFS" % squelch))
     return 0
 
 
@@ -2194,11 +2246,13 @@ def _flask_tests(neu_ff_unused, dateien):
         _ck(j2.get("da") is True and j2.get("kennung") == "K" and "Taupunkt 4" in j2.get("zeile", "") and "roh" not in j2, "/api/atis mit Daten: %s" % j2)
         _ck(bool(re.search(r"Info K · \d{2}\.\d{2}\.\d{4} \d{2}:\d{2}:\d{2} · vor \d+ min", j2.get("kopf", ""))), "Kopf mit Zeit und Alter: %s" % j2.get("kopf"))
         _ck("Nuremberg" not in json.dumps(j2, ensure_ascii=False), "kein Rohtext im API")
-        # Fehler im Block darf nichts kaputt machen
+        # Gewollter Fehlerpfad: selftest() wirft, der Block darf keinen Haken setzen und nicht abstuerzen.
+        print("selftest: gewollter Fehlerpfad (atis_kachel.selftest wirft absichtlich) – naechste Zeile 'atisKachel FEHLER:' ist erwartet")
         g2 = {"app": Flask("leer"), "_SDR_BASE": base, "__name__": "dashtest2"}
-        sys.modules["atis_kachel"].selftest = lambda: (_ for _ in ()).throw(RuntimeError("x"))
+        sys.modules["atis_kachel"].selftest = lambda: (_ for _ in ()).throw(RuntimeError("selftest-gewollt"))
         exec(compile(DASH_BLOCK, "atisblock2", "exec"), g2)
         _ck(not [f for f in g2["app"].after_request_funcs.get(None, []) if getattr(f, "__name__", "") == "_atis_after"], "Fehler im Selbsttest -> kein Haken, kein Absturz")
+        print("selftest: Fehlerpfad ok (kein Haken, kein Absturz)")
     finally:
         sys.path[:] = alte_pfade
         for m in ("zusatzinfo", "eddn_atis", "atis_kachel"):
@@ -2221,6 +2275,43 @@ def _node_check(dateien):
         r = subprocess.run([node, "--check", os.path.join(tmp, "a.js")], capture_output=True, text=True, timeout=30)
         _ck(r.returncode == 0, "JS der ATIS-Kachel syntaktisch ok %s" % (r.stderr or "")[:200])
     finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _endcheck_sim(dateien):
+    """Endpruefung /adsb gegen echten acars_kachel-Stand (Rohtext in der ACARS-Kachel ist gewollt) plus ATIS-Kachel."""
+    tmp = tempfile.mkdtemp(prefix="apply-atis2-endcheck-")
+    alte = list(sys.path)
+    mods = []
+    try:
+        for n in (AC, AK, EA):
+            if n in dateien:
+                with open(os.path.join(tmp, n), "wb") as f:
+                    f.write(dateien[n])
+        sys.path.insert(0, tmp)
+        for m in ("acars_kachel", "atis_kachel", "eddn_atis"):
+            sys.modules.pop(m, None)
+            mods.append(m)
+        import acars_kachel as ac
+        import atis_kachel as at
+        _ck("Rohtext" in ac.KARTE and 'id="acarsBox"' in ac.KARTE, "acars_kachel.py (Pi-Stand) hat ACARS-Rohtext – bleibt unveraendert")
+        _ck("Rohtext" not in at.KARTE and 'id="atisBox"' in at.KARTE, "ATIS-Kachel ohne Rohtext")
+        html = ac.seite("<html><body><p>x</p></body></html>")
+        html = at.seite(html)
+        html = html.replace("</body>", '<div class="card full" id="flugfunkBox"><div id="ffWetter"></div></div></body>')
+        _ck('id="atisBox"' in html and html.count("Rohtext") >= 1 and "Rohtext" not in _atis_ausschnitt(html),
+            "Seite enthaelt ACARS-Rohtext, ATIS-Ausschnitt nicht")
+        fe, _inf = seite_pruefen("/adsb", html)
+        _ck(fe == [], "Endpruefung mit echtem acars_kachel + ATIS ist ok (ACARS-Rohtext zaehlt nicht): %s" % fe)
+        fe2, _i2 = seite_pruefen("/adsb", html.replace('id="atKopf"', 'id="atKopf" data-x="x"><span>Rohtext</span><span'))
+        _ck(any("Rohtext" in x for x in fe2), "Rohtext in #atisBox wird erkannt: %s" % fe2)
+        fe3, _i3 = seite_pruefen("/adsb", html.replace('id="ffWetter"', 'id="ffWetter"').replace(
+            '<div id="ffWetter"></div>', '<div id="ffWetter"><details><summary>Rohtext</summary></details></div>'))
+        _ck(any("Rohtext" in x for x in fe3), "Rohtext in #ffWetter wird erkannt: %s" % fe3)
+    finally:
+        sys.path[:] = alte
+        for m in mods:
+            sys.modules.pop(m, None)
         shutil.rmtree(tmp, ignore_errors=True)
 
 
@@ -2338,14 +2429,40 @@ def selftest(root=BASIS):
         except (Stop, SyntaxError, OSError):
             _ck(all(stand(open(os.path.join(box, n), "rb").read()) == vorher[n] for n in BESTAND) and not os.path.exists(os.path.join(box, AK)),
                 "Fehler beim Schreiben -> alles zurueck")
-        # --fenster
+        # Endpruefung /adsb mit echtem acars_kachel.py (enthaelt 'Rohtext' in der ACARS-Anzeige, das bleibt so)
+        _endcheck_sim(dat)
+        # --fenster nur im Testordner, nie die Live-sdr_config.json
+        echt = os.path.join(BASIS, "sdr_config.json")
+        echt_vorher = None
+        if os.path.isfile(echt):
+            with open(echt, "rb") as fh:
+                echt_vorher = (os.path.getmtime(echt), fh.read())
+        print("selftest: --fenster nur im Testordner %s (Live-Datei %s wird nicht angefasst)" % (box, echt))
         with open(os.path.join(box, "sdr_config.json"), "w") as f:
             json.dump({"flugfunk_max_s": 100}, f)
-        _ck(fenster_setzen(box, False, dry=True) == 0 and json.load(open(os.path.join(box, "sdr_config.json"))) == {"flugfunk_max_s": 100}, "--fenster dry-run")
-        _ck(fenster_setzen(box, False, mitte=122.5, squelch=-22) == 0, "--fenster aus")
+        import io
+        buf = io.StringIO()
+        keep_out, sys.stdout = sys.stdout, buf
+        try:
+            r_dry = fenster_setzen(box, False, dry=True)
+            nach_dry = json.load(open(os.path.join(box, "sdr_config.json")))
+            r_set = fenster_setzen(box, False, mitte=122.5, squelch=-22)
+        finally:
+            sys.stdout = keep_out
+        ausg = buf.getvalue()
+        print(ausg, end="")
+        _ck(r_dry == 0 and nach_dry == {"flugfunk_max_s": 100}, "--fenster dry-run")
+        _ck(r_set == 0, "--fenster aus")
+        _ck("Testordner" in ausg and box in ausg and "nicht die Live-Datei" in ausg, "Fenster-Ausgabe als Testordner gekennzeichnet: %s" % ausg[-300:])
         c = json.load(open(os.path.join(box, "sdr_config.json")))
         _ck(c == {"flugfunk_max_s": 100, "flugfunk_atis_fenster": False, "flugfunk_atis_mitte_mhz": 122.5, "flugfunk_atis_squelch_dbfs": -22}, "--fenster schreibt nur seine Schluessel: %s" % c)
         _ck(_wirft(lambda: fenster_setzen(box, True, mitte=99), "ausserhalb"), "--mitte ausserhalb -> Stopp")
+        if echt_vorher is not None:
+            with open(echt, "rb") as fh:
+                jetzt = fh.read()
+            _ck(os.path.getmtime(echt) == echt_vorher[0] and jetzt == echt_vorher[1], "Selftest laesst die echte sdr_config.json unangetastet")
+        else:
+            _ck(not os.path.isfile(echt), "Selftest hat keine Live-sdr_config.json angelegt")
     finally:
         shutil.rmtree(box, ignore_errors=True)
 
