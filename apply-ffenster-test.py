@@ -291,7 +291,7 @@ def flugfunk_prozesse(proc="/proc", conf=None):
                 out.append(int(name))
     except OSError:
         pass
-    return out
+    return sorted(out)
 
 
 # ---------------------------------------------------------------- Pause (Uebergabe)
