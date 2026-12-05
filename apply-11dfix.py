@@ -797,18 +797,28 @@ def selftest(root=BASIS):
     # Hash-Pfad: Stand START -> ENDE
     tmp = tempfile.mkdtemp(prefix="apply-11dfix-")
     try:
-        basis = None
-        for cand in (os.path.join(root, PS), os.path.join("/workspace/ana/11dfix/base", PS)):
-            if os.path.isfile(cand) and sha256(open(cand, "rb").read()) == START[PS][0]:
-                basis = os.path.dirname(cand)
-                break
-        _ck(basis is not None, "keine START-Kopie von %s gefunden" % PS)
+        quellen = {}
+        for name in (PS, DASH):
+            kand = [os.path.join(root, name)]
+            try:
+                kand += [os.path.join(root, f) for f in sorted(os.listdir(root), reverse=True) if f.startswith(name + ".bak-11dfix-")]
+            except Exception:
+                pass
+            kand.append(os.path.join("/workspace/ana/11dfix/base", name))
+            for cand in kand:
+                try:
+                    if os.path.isfile(cand):
+                        raw = open(cand, "rb").read()
+                        if (sha256(raw), len(raw)) == START[name]:
+                            quellen[name] = cand
+                            break
+                except Exception:
+                    pass
+            _ck(name in quellen, "keine START-Kopie von %s gefunden" % name)
+        basis = len(quellen) == 2
         if basis:
             for name in (PS, DASH):
-                srcp = os.path.join(basis, name)
-                raw = open(srcp, "rb").read()
-                _ck((sha256(raw), len(raw)) == START[name], "%s START-Hash" % name)
-                shutil.copy2(srcp, os.path.join(tmp, name))
+                shutil.copy2(quellen[name], os.path.join(tmp, name))
             neu, info, raws, stands, schon = berechne(tmp)
             _ck(not schon, "nicht schon angewandt auf START")
             for name in (PS, DASH):
