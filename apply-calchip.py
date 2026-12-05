@@ -672,7 +672,9 @@ def _fake_live(tmp, pages="200"):
         RUN = fake_run
         HOLE = fake_hole
         SCHLAF = lambda s: None
-        rc = anwenden(tmp, False, False, True, boot_max=1)
+        import io, contextlib
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = anwenden(tmp, False, False, True, boot_max=1)
         return rc, calls, state, None
     except Stop as exc:
         return 2, calls, state, exc
@@ -751,10 +753,12 @@ def selftest(root=BASIS):
         # start_kopien findet bak im Root
         bak_root = tempfile.mkdtemp(prefix="calchip-bakroot-")
         try:
+            _ck(DASH in quellen, "START-Kopie fuer bak-Test")
             open(os.path.join(bak_root, DASH), "w").write("ende-stand")
-            shutil.copy2(os.path.join(START_KOPIE, DASH), os.path.join(bak_root, DASH + ".bak-irgendwas-20261205-000000"))
+            if DASH in quellen:
+                open(os.path.join(bak_root, DASH + ".bak-irgendwas-20261205-000000"), "wb").write(open(quellen[DASH], "rb").read())
             tre = start_kopien(bak_root, DASH)
-            _ck(any(x.endswith(".bak-irgendwas-20261205-000000") for x in tre), "START aus beliebigem bak-Name")
+            _ck(DASH not in quellen or any(x.endswith(".bak-irgendwas-20261205-000000") for x in tre), "START aus beliebigem bak-Name")
         finally:
             shutil.rmtree(bak_root, ignore_errors=True)
     finally:
