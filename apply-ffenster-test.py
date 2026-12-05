@@ -4,6 +4,13 @@
 
 Frage: Gehen Flugfunk 121,500 und 123,080 MHz in EINEM 2,4-MHz-Fenster (ein Stick, eine Mittenfrequenz)?
 
+v4: Ein Signal auf/um einem Zielkanal (+-6 kHz, 8,33-Raster: 123,080 = 123,075 MHz) ist Nutzsignal
+    (ATIS EDDN), keine Eigenstoerung, und blockiert keine Mittenfrequenz. Spur-Pruefung nur fuer
+    Frequenzen abseits der Zielkanaele, inklusive Spiegel/Alias auf die Kanaele. DC, Spiegel und
+    bekannte Spurs (120,000 / 125,000 / 125,007) duerfen nicht auf 121,500 oder 123,075 fallen.
+    Fenstertest 90 s gegen Referenz je Kanal: ATIS-Qualitaet (Pegel/SNR/Modulationsgrad),
+    121,500 Rauschboden/Squelch. Keine Sprachinhalte (TTDSG).
+
 Ablauf: 1) Vorpruefung (Hash-Guard, Werkzeuge, Stick per Sysfs, nur lesend)
         2) Flugfunk-Stick kurz uebernehmen ueber die Pausendatei flugfunk_pause.json (siehe unten)
         3) rtl_power 119,5-125,5 MHz in zwei versetzten Laeufen, Spur-Erkennung, Mittenfrequenz-Vorschlag
@@ -33,6 +40,8 @@ import tempfile
 import threading
 import time
 import uuid
+import wave
+import struct
 
 KENNUNG = "ffenster-test"
 HASH_SDR = ("2b97fd65fe74af866c1843275c954114d0ad96183eb4cf6a5e4768a04a80377b", 856187)
@@ -49,7 +58,8 @@ BAND_LO_B = 119100000     # zweiter Lauf: andere Hop-Lage, damit Hop-Mitten (DC-
 BAND_HI_B = 125900000
 BIN_HZ = 2000
 KANAL_NOT = 121500000
-KANAL_ATIS = 123080000
+KANAL_ATIS = 123080000      # 8,33-Kanalname; Sollfrequenz 123,075 MHz (siehe kanal_rf)
+VERSION = "4"
 RATE_HZ = 2400000
 MAX_VERSATZ_HZ = 950000     # Kanal darf hoechstens so weit von der Mitte liegen (Flugfunk-Gruppen nutzen +-1,0 MHz)
 DC_MARGE_HZ = 50000         # DC-Spitze (Mitte) mindestens so weit von jedem Kanal
@@ -57,8 +67,9 @@ SPUR_MARGE_HZ = 25000       # Spur / Alias mindestens so weit von jedem Kanal
 SPUR_DB = 8.0
 SPUR_MAX_BREITE_HZ = 15000
 PERSIST_TOL_HZ = 6000
-ATIS_TOL_HZ = 3000
+NUTZ_TOL_HZ = 6000          # Signal auf/um der 8,33-Sollfrequenz eines Zielkanals = Nutzsignal, keine Spur
 KANAL_PEGEL_BREIT_HZ = 6000
+BEKANNTE_SPURS = (120000000, 125000000, 125007000)
 MAX_RUNTIME_MIN = 14
 WARTE_FREI_S = 45
 WIEDER_S = 90
@@ -93,6 +104,66 @@ def mhz(hz, n=3):
 
 def khz(hz):
     return "%+d" % int(round(hz / 1000.0))
+
+
+def kanal_rf(hz):
+    """8,33-kHz-Kanalname in Hz -> Soll-Sendefrequenz in Hz. 123,080 bezeichnet 123,0750."""
+    try:
+        hz = int(round(float(hz)))
+    except (TypeError, ValueError):
+        return hz
+    block = (hz // 100000) * 100000
+    off = int(round((hz - block) / 5000.0)) * 5000
+    tab = {
+        0: 0, 5000: 0, 10000: 8333, 15000: 16667,
+        25000: 25000, 30000: 25000, 35000: 33333, 40000: 41667,
+        50000: 50000, 55000: 50000, 60000: 58333, 65000: 66667,
+        75000: 75000, 80000: 75000, 85000: 83333, 90000: 91667,
+    }
+    if off in tab:
+        return block + tab[off]
+    return hz
+
+
+def ziel_rf(kanaele=(KANAL_NOT, KANAL_ATIS)):
+    """Sollfrequenzen der Zielkanaele, ohne Doppelte."""
+    out = []
+    for k in kanaele:
+        rf = kanal_rf(k)
+        if rf not in out:
+            out.append(rf)
+    return tuple(out)
+
+
+def ist_nutzsignal(f, kanaele=(KANAL_NOT, KANAL_ATIS), tol=NUTZ_TOL_HZ):
+    """True, wenn f auf/um einem Zielkanal liegt (nicht bei bekannten Eigenstoerungen)."""
+    try:
+        f = float(f)
+    except (TypeError, ValueError):
+        return False
+    for sp in BEKANNTE_SPURS:
+        if abs(f - sp) <= 2000:
+            return False
+    for k in kanaele:
+        if abs(f - kanal_rf(k)) <= tol or abs(f - k) <= tol:
+            return True
+    return False
+
+
+def nutz_name(f, kanaele=(KANAL_NOT, KANAL_ATIS)):
+    """Kurze Bezeichnung eines Nutzsignals, oder None."""
+    if not ist_nutzsignal(f, kanaele):
+        return None
+    try:
+        f = float(f)
+    except (TypeError, ValueError):
+        return "Nutzsignal"
+    for k, lab in ((KANAL_ATIS, "ATIS"), (KANAL_NOT, "Notfrequenz")):
+        if abs(f - kanal_rf(k)) <= NUTZ_TOL_HZ or abs(f - k) <= NUTZ_TOL_HZ:
+            if k == KANAL_ATIS:
+                return "Nutzsignal %s (8,33-Kanal %s = Soll %s)" % (lab, mhz(k), mhz(kanal_rf(k)))
+            return "Nutzsignal %s" % lab
+    return "Nutzsignal auf Zielkanal"
 
 
 # ---------------------------------------------------------------- Dateien und Hash
@@ -548,25 +619,43 @@ def alias(f, c, rate=RATE_HZ):
     return c + ((f - c + rate / 2.0) % rate) - rate / 2.0
 
 
+def _sperrliste(pers, kanaele=(KANAL_NOT, KANAL_ATIS)):
+    """Spurs, die eine Mittenfrequenz blockieren koennen: persistent, ohne Nutzsignale, plus bekannte Eigenstoerungen."""
+    out = []
+    for s in pers or []:
+        if ist_nutzsignal(s["f"], kanaele):
+            continue
+        out.append(s)
+    for kf in BEKANNTE_SPURS:
+        if not any(abs(s["f"] - kf) <= PERSIST_TOL_HZ for s in out):
+            out.append({"f": float(kf), "ex": 0, "pegel": 0, "breite": 0, "bekannt": True})
+    return out
+
+
 def mittenfrequenz(pers, kanaele=(KANAL_NOT, KANAL_ATIS)):
-    """-> (vorschlag-dict oder None, hinweise). Rasterung 5 kHz."""
-    lo = max(kanaele) - MAX_VERSATZ_HZ
-    hi = min(kanaele) + MAX_VERSATZ_HZ
+    """-> (vorschlag-dict oder None, hinweise). Rasterung 5 kHz.
+
+    Nutzsignale auf/um den Zielkanaelen (+-NUTZ_TOL_HZ, 8,33-Sollfrequenz) blockieren nicht.
+    DC, Spiegel und bekannte Spurs duerfen nicht auf die Sollfrequenzen (121,500 / 123,075) fallen.
+    """
+    schutz = ziel_rf(kanaele)
+    lo = max(schutz) - MAX_VERSATZ_HZ
+    hi = min(schutz) + MAX_VERSATZ_HZ
+    # Bevorzugte Mitte: arithmetisches Mittel der Kanalnamen (122,290); Schutz bleibt die Sollfrequenz.
     mitte = 0.5 * (min(kanaele) + max(kanaele))
+    sperr = _sperrliste(pers, kanaele)
     beste, bester_rest = None, None
     c = int(math.ceil(lo / 5000.0) * 5000)
     while c <= hi:
         grund = None
-        marge = min(abs(c - k) for k in kanaele)
+        marge = min(abs(c - k) for k in schutz)
         if marge < DC_MARGE_HZ:
             grund = "DC-Spitze zu nah am Kanal"
         else:
-            for s in pers:
+            for s in sperr:
                 direkt = abs(s["f"] - c) <= RATE_HZ / 2.0
-                if direkt and abs(s["f"] - KANAL_ATIS) <= ATIS_TOL_HZ:
-                    continue        # steht genau auf dem ATIS-Kanal: Sender, keine Spur
                 a = alias(s["f"], c)
-                d = min(abs(a - k) for k in kanaele)
+                d = min(abs(a - k) for k in schutz)
                 marge = min(marge, d)
                 if d < SPUR_MARGE_HZ:
                     grund = "%s MHz (%s) faellt auf %s MHz" % (mhz(s["f"]), "direkt" if direkt else "als Alias", mhz(a))
@@ -582,13 +671,93 @@ def mittenfrequenz(pers, kanaele=(KANAL_NOT, KANAL_ATIS)):
         return None, [bester_rest or "kein Kandidat im erlaubten Bereich"]
     c = beste[1]
     hin = []
-    for s in pers:
-        direkt = abs(s["f"] - c) <= RATE_HZ / 2.0
-        if direkt and abs(s["f"] - KANAL_ATIS) <= ATIS_TOL_HZ:
-            hin.append("Dauertraeger auf %s MHz = ATIS-Sender, nicht als Spur gewertet" % mhz(s["f"]))
-        elif not direkt:
+    for s in (pers or []):
+        if ist_nutzsignal(s["f"], kanaele):
+            hin.append("Dauertraeger auf %s MHz = %s, nicht als Spur gewertet" % (mhz(s["f"], 5), nutz_name(s["f"])))
+        elif abs(s["f"] - c) > RATE_HZ / 2.0:
             hin.append("Spur %s MHz erscheint im Fenster als Alias bei %s MHz" % (mhz(s["f"]), mhz(alias(s["f"], c))))
-    return {"c": c, "marge": beste[2], "versatz": [k - c for k in kanaele]}, hin
+    return {"c": c, "marge": beste[2], "versatz": [k - c for k in kanaele], "versatz_rf": [k - c for k in schutz]}, hin
+
+
+# ---------------------------------------------------------------- Audio-Merkmale (kein Sprachinhalt)
+def _pcm_lesen(pfad, max_s=8):
+    """-> (rate, [float]) oder (None, None). Nur Pegel, kein Text."""
+    try:
+        with open(pfad, "rb") as fh:
+            kopf = fh.read(12)
+        if kopf.startswith(b"RIFF"):
+            with wave.open(pfad, "rb") as w:
+                rate = w.getframerate() or 8000
+                nch = w.getnchannels() or 1
+                sw = w.getsampwidth()
+                nehmen = min(w.getnframes(), int(rate * max_s))
+                roh = w.readframes(nehmen)
+            if sw != 2 or nehmen <= 0:
+                return None, None
+            nfr = len(roh) // (2 * nch)
+            vals = struct.unpack("<" + "h" * (nfr * nch), roh[:nfr * nch * 2])
+            if nch == 1:
+                return rate, [v / 32768.0 for v in vals]
+            return rate, [vals[i] / 32768.0 for i in range(0, len(vals), nch)]
+        ff = shutil.which("ffmpeg") or shutil.which("avconv")
+        if not ff:
+            return None, None
+        import tempfile as _tf
+        tmp = _tf.NamedTemporaryFile(prefix="ffenster-pcm-", suffix=".wav", dir="/tmp", delete=False)
+        tmp.close()
+        try:
+            r = subprocess.run(
+                [ff, "-loglevel", "error", "-t", str(int(max_s)), "-i", pfad, "-ac", "1", "-ar", "8000", "-f", "wav", "-y", tmp.name],
+                capture_output=True, timeout=20)
+            if r.returncode != 0 or not os.path.isfile(tmp.name) or os.path.getsize(tmp.name) < 44:
+                return None, None
+            return _pcm_lesen(tmp.name, max_s=max_s)
+        finally:
+            try:
+                os.unlink(tmp.name)
+            except OSError:
+                pass
+    except Exception:
+        return None, None
+    return None, None
+
+
+def audio_merkmale(ordner, max_s=8):
+    """Technische Merkmale der Testdateien (RMS, Modulationsgrad-Schaetzung). Kein Sprachinhalt."""
+    out = {"rms": None, "mod_grad": None}
+    try:
+        if not os.path.isdir(ordner):
+            return out
+        files = []
+        for n in os.listdir(ordner):
+            pf = os.path.join(ordner, n)
+            try:
+                if os.path.isfile(pf) and os.path.getsize(pf) >= 44:
+                    files.append(pf)
+            except OSError:
+                continue
+        files.sort(key=lambda pf: (0 if pf.lower().endswith(".wav") else 1, -os.path.getsize(pf)))
+        for pf in files:
+            rate, xs = _pcm_lesen(pf, max_s=max_s)
+            if not xs or len(xs) < 32:
+                continue
+            rms = math.sqrt(sum(x * x for x in xs) / float(len(xs)))
+            out["rms"] = rms
+            mean = sum(xs) / float(len(xs))
+            # DC-behaftete Huelle (AM-Demod ohne Hochpass): klassischer Modulationsgrad
+            if mean > 0.02 and mean > 0.05 * (max(xs) - min(xs) + 1e-12):
+                ys = sorted(xs)
+            else:
+                ys = sorted(abs(x) for x in xs)
+            nn = len(ys)
+            p5 = ys[max(0, int(0.05 * nn))]
+            p95 = ys[min(nn - 1, int(0.95 * nn))]
+            if (p95 + p5) > 1e-9:
+                out["mod_grad"] = (p95 - p5) / (p95 + p5)
+            break
+    except Exception:
+        pass
+    return out
 
 
 # ---------------------------------------------------------------- Demodulation
@@ -706,6 +875,13 @@ def demod_lauf(binary, serial, gain, center_hz, kanaele, dauer_s, tmpdir, name, 
         d = res["kanal"][int(hz)]
         d["noise_mittel"] = (sum(d["noise"]) / len(d["noise"])) if d["noise"] else None
         d["signal_mittel"] = (sum(d["signal"]) / len(d["signal"])) if d["signal"] else None
+        if d["signal_mittel"] is not None and d["noise_mittel"] is not None:
+            d["snr"] = d["signal_mittel"] - d["noise_mittel"]
+        else:
+            d["snr"] = None
+        mer = audio_merkmale(os.path.join(wurzel, str(int(hz))))
+        d["rms"] = mer.get("rms")
+        d["mod_grad"] = mer.get("mod_grad")
     try:
         fehl = stderr_ende(errp, 6)
         for mark in ("Failed to", "failed to initialize", "async read failed", "All receivers failed", "usb_claim_interface", "No supported devices"):
@@ -723,7 +899,7 @@ def demod_lauf(binary, serial, gain, center_hz, kanaele, dauer_s, tmpdir, name, 
 
 # ---------------------------------------------------------------- Bewertung
 def bewerten(vorschlag, fenster, ref, demod_s, ref_s):
-    """-> (ja, gruende, kanalzeilen)"""
+    """-> (ja, gruende, kanalzeilen). ATIS: Pegel/SNR/Modulationsgrad vs Referenz; 121,500: Rauschboden/Squelch."""
     gruende = []
     zeilen = []
     if vorschlag is None:
@@ -738,12 +914,29 @@ def bewerten(vorschlag, fenster, ref, demod_s, ref_s):
         r = (ref or {}).get(hz)
         lab = "Notfrequenz" if hz == KANAL_NOT else "ATIS"
         wn = w.get("noise_mittel")
-        rn = r["noise_mittel"] if r else None
+        rn = r.get("noise_mittel") if r else None
         dn = (wn - rn) if (wn is not None and rn is not None) else None
+        ws = w.get("signal_mittel")
+        rs = r.get("signal_mittel") if r else None
+        ds = (ws - rs) if (ws is not None and rs is not None) else None
+        wsnr = w.get("snr")
+        if wsnr is None and ws is not None and wn is not None:
+            wsnr = ws - wn
+        rsnr = r.get("snr") if r else None
+        if rsnr is None and r and rs is not None and rn is not None:
+            rsnr = rs - rn
+        dsnr = (wsnr - rsnr) if (wsnr is not None and rsnr is not None) else None
+        wmod = w.get("mod_grad")
+        rmod = r.get("mod_grad") if r else None
         w_oeff = w.get("oeffnungen", 0)
         erwartet = (r["oeffnungen"] * demod_s / float(ref_s)) if (r and ref_s) else 0.0
-        zeilen.append({"hz": hz, "lab": lab, "noise": wn, "ref_noise": rn, "dn": dn, "oeff": w_oeff, "ref_oeff": (r or {}).get("oeffnungen"),
-                       "aktiv": w.get("aktiv_s", 0.0), "ref_aktiv": (r or {}).get("aktiv_s"), "sig": w.get("signal_mittel")})
+        zeilen.append({
+            "hz": hz, "lab": lab, "noise": wn, "ref_noise": rn, "dn": dn,
+            "oeff": w_oeff, "ref_oeff": (r or {}).get("oeffnungen"),
+            "aktiv": w.get("aktiv_s", 0.0), "ref_aktiv": (r or {}).get("aktiv_s"),
+            "sig": ws, "ref_sig": rs, "ds": ds, "snr": wsnr, "ref_snr": rsnr, "dsnr": dsnr,
+            "mod": wmod, "ref_mod": rmod, "rms": w.get("rms"), "ref_rms": (r or {}).get("rms"),
+        })
         if wn is None:
             gruende.append("%s: kein Rauschpegel aus rtl_airband (Statistikdatei fehlt)" % lab)
         if dn is not None and dn > NOISE_FAIL_DB:
@@ -752,9 +945,16 @@ def bewerten(vorschlag, fenster, ref, demod_s, ref_s):
             grenze = int(math.ceil(erwartet * 1.5)) + 3
             if w_oeff > grenze:
                 gruende.append("Notfrequenz: %d Squelch-Oeffnungen im Fenster (einzeln hochgerechnet %.1f) - Stoerung?" % (w_oeff, erwartet))
-        if hz == KANAL_ATIS and r and ref_s and r["aktiv_s"] / float(ref_s) >= 0.3:
-            if w.get("aktiv_s", 0.0) / float(demod_s) < 0.5 * r["aktiv_s"] / float(ref_s):
-                gruende.append("ATIS: im Fenster deutlich seltener offen als einzeln")
+        if hz == KANAL_ATIS:
+            if r and ref_s and r.get("aktiv_s", 0.0) / float(ref_s) >= 0.3:
+                if w.get("aktiv_s", 0.0) / float(demod_s) < 0.5 * r["aktiv_s"] / float(ref_s):
+                    gruende.append("ATIS: im Fenster deutlich seltener offen als einzeln")
+            if dsnr is not None and dsnr < -NOISE_FAIL_DB:
+                gruende.append("ATIS: SNR im Fenster %.1f dB schlechter als einzeln" % (-dsnr))
+            if ds is not None and ds < -NOISE_FAIL_DB:
+                gruende.append("ATIS: Pegel im Fenster %.1f dB niedriger als einzeln" % (-ds))
+            if wmod is not None and rmod is not None and rmod >= 0.15 and wmod < 0.5 * rmod:
+                gruende.append("ATIS: Modulationsgrad im Fenster deutlich geringer als einzeln (%.0f %% vs %.0f %%)" % (100 * wmod, 100 * rmod))
     if ref is None:
         zeilen.append(None)
     return (not gruende), gruende, zeilen
@@ -778,7 +978,7 @@ def ablauf(args, basis, werkzeug_dir=None, procroot="/proc", sysroot="/sys/bus/u
     """-> exit code. Raeumt in jedem Fall auf.
     tmp_wurzel: nur Selbsttest (Temp-Dateien im Testordner); im Echtlauf ungesetzt -> /dev/shm oder Standard-Temp."""
     t_start = time.time()
-    p("=== Flugfunk-Fenster-Test: 121,500 + 123,080 MHz in einem Fenster ===")
+    p("=== Flugfunk-Fenster-Test v%s: 121,500 + 123,080 MHz (Soll 123,075) in einem Fenster ===" % VERSION)
     ok, zl, hook, text_ff = guard(basis, ohne_hash)
     for z in zl:
         p("  " + z)
@@ -835,6 +1035,7 @@ def ablauf(args, basis, werkzeug_dir=None, procroot="/proc", sysroot="/sys/bus/u
     tmp = None
     code = 2
     ergebnis = {}
+    t_pause = None
     try:
         if tmp_wurzel is None:
             tmp_wurzel = "/dev/shm" if os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK) else None
@@ -844,7 +1045,8 @@ def ablauf(args, basis, werkzeug_dir=None, procroot="/proc", sysroot="/sys/bus/u
         STATE["pause"] = pz
         phase("uebernahme")
         pz.start()
-        t = time.time()
+        t_pause = time.time()
+        t = t_pause
         frei = False
         while time.time() - t < args.frei_s:
             if not flugfunk_prozesse(procroot, conf=ff_conf):
@@ -885,24 +1087,35 @@ def ablauf(args, basis, werkzeug_dir=None, procroot="/proc", sysroot="/sys/bus/u
             spur_sets.append(spurs_finden(fr, db, ref))
         pers, nur = persistente(spur_sets[0], spur_sets[1])
         p("Spektrum %s-%s MHz (2 versetzte Laeufe a %d s):" % (mhz(BAND_LO, 1), mhz(BAND_HI, 1), args.spektrum_s))
-        p("  Eigenstoerungen (in beiden Laeufen auf gleicher Frequenz): %d" % len(pers))
-        for s in sorted(pers, key=lambda x: -x["ex"])[:8]:
-            marke = ""
-            if abs(s["f"] - KANAL_NOT) <= ATIS_TOL_HZ:
-                marke = "  <-- AUF DER NOTFREQUENZ"
-            elif abs(s["f"] - KANAL_ATIS) <= ATIS_TOL_HZ:
-                marke = "  (= ATIS-Dauertraeger, Sender)"
-            p("    %s MHz  +%.0f dB ueber Umgebung%s" % (mhz(s["f"]), s["ex"], marke))
+        eigen = [s for s in pers if not ist_nutzsignal(s["f"])]
+        nutz = [s for s in pers if ist_nutzsignal(s["f"])]
+        p("  Eigenstoerungen (in beiden Laeufen, abseits der Zielkanaele): %d" % len(eigen))
+        for s in sorted(eigen, key=lambda x: -x["ex"])[:8]:
+            p("    %s MHz  +%.0f dB ueber Umgebung" % (mhz(s["f"]), s["ex"]))
+        if nutz:
+            p("  Nutzsignale auf/nahe Zielkanaelen (keine Spurs, blockieren die Mitte nicht): %d" % len(nutz))
+            for s in sorted(nutz, key=lambda x: -x["ex"])[:6]:
+                p("    %s MHz  +%.0f dB  (= %s)" % (mhz(s["f"], 5), s["ex"], nutz_name(s["f"])))
         if nur:
             p("  Nur in einem Lauf (Messartefakt/DC-Spitze der Messung, nicht gewertet): %d" % len(nur))
-        for f0 in (120000000, 125000000):
+        for f0 in BEKANNTE_SPURS:
             e = [exzess_bei(fr, db, f0) for fr, db in gitter]
-            p("  Pruefung %s MHz: %s" % (mhz(f0), " / ".join(("%+.0f dB" % x) if x is not None else "n/a" for x in e)) +
+            p("  Pruefung %s MHz: %s" % (mhz(f0, 3), " / ".join(("%+.0f dB" % x) if x is not None else "n/a" for x in e)) +
               ("  -> Spur bestaetigt" if any(x is not None and x >= SPUR_DB for x in e) else "  -> keine deutliche Spur"))
+        gesehen = set()
         for k in (KANAL_NOT, KANAL_ATIS):
-            e = [exzess_bei(fr, db, k) for fr, db in gitter]
-            p("  Pegel auf %s MHz: %s" % (mhz(k), " / ".join(("%+.0f dB" % x) if x is not None else "n/a" for x in e)) +
-              ("  (Dauertraeger/Signal)" if any(x is not None and x >= SPUR_DB for x in e) else ""))
+            for f0 in (k, kanal_rf(k)):
+                if f0 in gesehen:
+                    continue
+                gesehen.add(f0)
+                e = [exzess_bei(fr, db, f0) for fr, db in gitter]
+                lab = mhz(f0, 3)
+                if f0 == kanal_rf(k) and f0 != k:
+                    lab = "%s (Soll von %s)" % (mhz(f0, 3), mhz(k))
+                mark = ""
+                if any(x is not None and x >= SPUR_DB for x in e):
+                    mark = "  (Nutzsignal)" if ist_nutzsignal(f0) else "  (Dauertraeger/Signal)"
+                p("  Pegel auf %s MHz: %s%s" % (lab, " / ".join(("%+.0f dB" % x) if x is not None else "n/a" for x in e), mark))
         vorschlag, hinweise = mittenfrequenz(pers)
         if vorschlag is None:
             p("Mittenfrequenz: KEINE geeignete (%s)" % hinweise[0])
@@ -931,14 +1144,23 @@ def ablauf(args, basis, werkzeug_dir=None, procroot="/proc", sysroot="/sys/bus/u
         ja, gruende, zeilen = bewerten(vorschlag, fenster, ref, args.demod_s, args.referenz_s)
         ergebnis = {"ja": ja, "gruende": gruende}
         if fenster is not None:
-            p("  %-19s %9s %9s %7s %8s %9s %8s" % ("Kanal (MHz)", "Rausch.", "einzeln", "Diff", "Oeffn.", "einzeln", "offen s~"))
-            p("  %-19s %9s %9s %7s %8s %9s %8s" % ("", "dBFS", "dBFS", "dB", "Fenster", "(%ds)" % args.referenz_s, ""))
+            p("  %-19s %8s %8s %6s %6s %6s %7s %7s %6s %7s" % (
+                "Kanal (MHz)", "Rausch.", "einz.", "dR", "SNR", "einz.", "Pegel", "einz.", "Oeffn", "offen s"))
+            p("  %-19s %8s %8s %6s %6s %6s %7s %7s %6s %7s" % (
+                "", "dBFS", "dBFS", "dB", "dB", "dB", "dBFS", "dBFS", "Fenst.", ""))
             for z in zeilen:
                 if not z:
                     continue
-                p("  %-19s %9s %9s %7s %8s %9s %8s" % (
-                    mhz(z["hz"]) + (" Guard" if z["hz"] == KANAL_NOT else " ATIS"), zahl(z["noise"]), zahl(z["ref_noise"]), zahl(z["dn"]),
-                    z["oeff"], "-" if z["ref_oeff"] is None else z["ref_oeff"], zahl(z["aktiv"], 0)))
+                p("  %-19s %8s %8s %6s %6s %6s %7s %7s %6s %7s" % (
+                    mhz(z["hz"]) + (" Guard" if z["hz"] == KANAL_NOT else " ATIS"),
+                    zahl(z["noise"]), zahl(z["ref_noise"]), zahl(z["dn"]),
+                    zahl(z.get("snr")), zahl(z.get("ref_snr")),
+                    zahl(z.get("sig")), zahl(z.get("ref_sig")),
+                    z["oeff"], zahl(z["aktiv"], 0)))
+                if z["hz"] == KANAL_ATIS and (z.get("mod") is not None or z.get("ref_mod") is not None):
+                    p("    ATIS-Modulationsgrad: Fenster %s, einzeln %s (kein Sprachinhalt, nur Kennwert)" % (
+                        (zahl(100 * z["mod"], 0) + " %") if z.get("mod") is not None else "-",
+                        (zahl(100 * z["ref_mod"], 0) + " %") if z.get("ref_mod") is not None else "-"))
             if ref is None:
                 p("  (ohne Einzel-Referenz: kein Vergleich moeglich)")
         p("")
@@ -960,7 +1182,9 @@ def ablauf(args, basis, werkzeug_dir=None, procroot="/proc", sysroot="/sys/bus/u
             aufraeumen(basis, pz, tmp, procroot, args.wieder_s, "ja" if code in (0, 2, 130) else "nein")
         except BaseException as exc2:
             p("WARNUNG Aufraeumen: %s" % type(exc2).__name__)
-        p("Dauer: %d s." % (time.time() - t_start))
+        unbeob = (time.time() - t_pause) if t_pause else 0.0
+        p("Dauer: %d s. 121,5 war ca. %d s unbeobachtet (Pause+Messung, Obergrenze %d min)." % (
+            time.time() - t_start, int(round(unbeob)), int(args.max_min)))
     return code
 
 
@@ -1009,7 +1233,7 @@ sek = int(a[a.index("-e") + 1].rstrip("s"))
 out = a[-1]
 random.seed(lo)
 hop = 2400000
-spurs = {120000000: 22.0, 125000000: 16.0, 123080000: 20.0}
+spurs = {120000000: 22.0, 125000000: 16.0, 125007000: 18.0, 123075000: 35.0}
 n = int((hi - lo) / st)
 zl = []
 for s in range(sek):
@@ -1035,7 +1259,7 @@ open(out, "w").write("\n".join(zl) + "\n")
 '''
 
 FAKE_AIRBAND = r'''#!/usr/bin/env python3
-import sys, os, re, time, signal
+import sys, os, re, time, signal, math, struct, wave
 cfg = sys.argv[sys.argv.index("-c") + 1]
 t = open(cfg).read()
 stats = re.search(r'stats_filepath = "([^"]+)"', t).group(1)
@@ -1045,6 +1269,19 @@ laufend = [True]
 def ende(*_):
     laufend[0] = False
 signal.signal(signal.SIGTERM, ende)
+def wav_am(pfad, sek=1.0, rate=8000):
+    n = int(rate * sek)
+    with wave.open(pfad, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        buf = bytearray()
+        for i in range(n):
+            tt = i / float(rate)
+            env = 0.5 * (1.0 + 0.4 * math.sin(2 * math.pi * 3.0 * tt))
+            x = env * math.sin(2 * math.pi * 700.0 * tt)
+            buf += struct.pack("<h", int(max(-1, min(1, x)) * 30000))
+        w.writeframes(bytes(buf))
 def schreibe():
     z = []
     for f in frs:
@@ -1057,6 +1294,7 @@ schreibe()
 i = 0
 akt = dirs[frs.index("123.080")] if "123.080" in frs else None
 if akt:
+    wav_am(os.path.join(akt, "spruch.wav"), 1.0)
     open(akt + "/spruch_x.mp3", "wb").write(b"a")
 while laufend[0]:
     i += 1
@@ -1142,26 +1380,48 @@ def selftest():
     fr2 = [lo for lo in range(121000000, 122000000, BIN_HZ)]
     d2 = [-50 + (15 if 121480000 <= f <= 121560000 else 0) for f in fr2]
     assert spurs_finden(fr2, d2, BIN_HZ) == []
-    print("selftest: Alias und Mittenfrequenz ...", flush=True)
+    print("selftest: 8,33-Raster, Nutzsignal, Alias und Mittenfrequenz ...", flush=True)
+    assert kanal_rf(KANAL_ATIS) == 123075000 and kanal_rf(KANAL_NOT) == KANAL_NOT
+    assert kanal_rf(123080000) == 123075000 and kanal_rf(123075000) == 123075000
+    assert ist_nutzsignal(123075490) and ist_nutzsignal(123080000) and ist_nutzsignal(123075000)
+    assert ist_nutzsignal(121500000) and not ist_nutzsignal(120000000) and not ist_nutzsignal(125007000)
+    assert not ist_nutzsignal(122500000)
     assert abs(alias(120000000, 122290000) - 122400000) < 1 and abs(alias(125000000, 122290000) - 122600000) < 1
     assert alias(122100000, 122290000) == 122100000
     v, h = mittenfrequenz(pers)
     assert v and abs(v["c"] - 122290000) <= 10000, v      # Mitte der beiden Kanaele, Spuren ausserhalb
     assert any("120,00" in x for x in h), h
     for s in pers:
+        if ist_nutzsignal(s["f"]):
+            continue
         a = alias(s["f"], v["c"])
-        assert min(abs(a - KANAL_NOT), abs(a - KANAL_ATIS)) >= SPUR_MARGE_HZ or abs(s["f"] - KANAL_ATIS) <= ATIS_TOL_HZ
-    # Spur genau auf 121,500: es gibt keinen Vorschlag
+        assert min(abs(a - k) for k in ziel_rf()) >= SPUR_MARGE_HZ, (s, a, v)
+    # Energie genau auf 121,500 ist Nutzsignal (Kanal selbst) und blockiert die Mitte nicht
     v2, h2 = mittenfrequenz(pers + [{"f": 121500000.0, "ex": 12, "pegel": -38, "breite": 4000}])
-    assert v2 is None and "121,500" in h2[0], (v2, h2)
-    v3, _h3 = mittenfrequenz([{"f": 120000000.0 + 0, "ex": 12, "pegel": -38, "breite": 4000}, {"f": 123080000.0 + 1000, "ex": 20, "pegel": -30, "breite": 4000}])
+    assert v2 is not None and abs(v2["c"] - 122290000) <= 10000, (v2, h2)
+    assert any("Nutzsignal" in x and "Notfrequenz" in x for x in h2), h2
+    v3, _h3 = mittenfrequenz([{"f": 120000000.0, "ex": 12, "pegel": -38, "breite": 4000}, {"f": 123080000.0 + 1000, "ex": 20, "pegel": -30, "breite": 4000}])
     assert v3 is not None and abs(v3["c"] - 122290000) <= 100000
     # Spur ausserhalb: Alias darf nie auf einem Kanal liegen
     v4, v4_h = mittenfrequenz([{"f": 119100000.0, "ex": 12, "pegel": -38, "breite": 4000}])
     assert v4 is None and "121,500" in v4_h[0], v4_h      # 119,100 + 2,4 MHz = 121,500: Alias auf dem Kanal, unabhaengig von der Mitte
-    # ATIS-Dauertraeger zaehlt nicht als Spur
-    v5, h5 = mittenfrequenz(pers + [{"f": 123080500.0, "ex": 20, "pegel": -30, "breite": 4000}])
-    assert v5 is not None and any("ATIS" in x for x in h5)
+    # ATIS-Dauertraeger bei 123,075 (Pi-Messung, 4,5 kHz neben dem Kanalnamen) zaehlt nicht als Spur
+    v5, h5 = mittenfrequenz(pers + [{"f": 123075490.0, "ex": 35, "pegel": -15, "breite": 4000}])
+    assert v5 is not None and abs(v5["c"] - 122290000) <= 10000, (v5, h5)
+    assert any("Nutzsignal" in x and "ATIS" in x for x in h5), h5
+    # nur der Pi-Traeger plus bekannte Spurs: es muss eine Mitte geben (v3 lieferte KEINE)
+    v6, h6 = mittenfrequenz([
+        {"f": 120000000.0, "ex": 17, "pegel": -33, "breite": 4000},
+        {"f": 125000000.0, "ex": 20, "pegel": -30, "breite": 4000},
+        {"f": 125007000.0, "ex": 23, "pegel": -27, "breite": 4000},
+        {"f": 123075490.0, "ex": 44, "pegel": -10, "breite": 4000},
+    ])
+    assert v6 is not None, h6
+    a125 = alias(125007000.0, v6["c"])
+    assert min(abs(a125 - k) for k in ziel_rf()) >= SPUR_MARGE_HZ, (v6, a125)
+    # Alias einer Spur auf 123,075 blockiert (nicht das Nutzsignal selbst)
+    v7, h7 = mittenfrequenz([{"f": 123075000.0 - RATE_HZ, "ex": 12, "pegel": -38, "breite": 4000}])
+    assert v7 is None and "123,075" in h7[0], (v7, h7)
     print("selftest: Statistik, Konfig, CSV ...", flush=True)
     par = {"thr": "-32", "snr": "10", "rate": "2.4", "gain": 40, "serial": None}
     c = config_bauen("12345678", 40, 122290000, (KANAL_NOT, KANAL_ATIS), "/t/x", "/t/x.stats", par)
@@ -1200,6 +1460,22 @@ def selftest():
         kan[KANAL_ATIS]["aktiv_s"] = 0.0
         ja, g, _z = bewerten({"c": 1}, fen, rf, 6, 3)
         assert not ja and any("ATIS" in x for x in g)
+        kan[KANAL_ATIS]["aktiv_s"] = 5.0
+        kan[KANAL_ATIS]["signal_mittel"] = -40
+        kan[KANAL_ATIS]["snr"] = 7.0
+        rf[KANAL_ATIS]["signal_mittel"] = -30
+        rf[KANAL_ATIS]["snr"] = 17.0
+        ja, g, _z = bewerten({"c": 1}, fen, rf, 6, 3)
+        assert not ja and any("SNR" in x or "Pegel" in x for x in g), g
+        kan[KANAL_ATIS]["signal_mittel"] = -30
+        kan[KANAL_ATIS]["snr"] = 17.0
+        kan[KANAL_ATIS]["mod_grad"] = 0.10
+        rf[KANAL_ATIS]["mod_grad"] = 0.44
+        ja, g, _z = bewerten({"c": 1}, fen, rf, 6, 3)
+        assert not ja and any("Modulationsgrad" in x for x in g), g
+        kan[KANAL_ATIS]["mod_grad"] = 0.40
+        ja, g, _z = bewerten({"c": 1}, fen, rf, 6, 3)
+        assert ja, g
         assert bewerten(None, None, None, 6, 3)[0] is False
         assert scrub_test()
     finally:
@@ -1328,6 +1604,10 @@ def selftest():
         assert rc == 0, out
         assert "EMPFEHLUNG: JA" in out and "122,290 MHz" in out, out
         assert "120,000" in out and "125,000" in out and "12345678" not in out, out
+        assert "Nutzsignal" in out and "123,075" in out, out
+        assert "keine Mittenfrequenz" not in out
+        assert "unbeobachtet" in out
+        assert "Modulationsgrad" in out or "ATIS-Modulationsgrad" in out
         assert not os.path.exists(os.path.join(basis, PAUSE_NAME)), "Pausendatei blieb"
         assert ffproc(), "Flugfunk-Attrappe lief nicht wieder"
         assert not [x for x in os.listdir(basis) if "tmp-" in x]
@@ -1436,7 +1716,7 @@ def scrub_test():
 
 # ---------------------------------------------------------------- main
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="Flugfunk-Fenster-Test 121,500 + 123,080 MHz (aendert nichts dauerhaft)")
+    ap = argparse.ArgumentParser(description="Flugfunk-Fenster-Test v4: 121,500 + 123,080 (Soll 123,075) in einem Fenster (aendert nichts dauerhaft)")
     ap.add_argument("--selftest", action="store_true")
     ap.add_argument("--dry-run", action="store_true", dest="dry_run")
     ap.add_argument("--basis")
