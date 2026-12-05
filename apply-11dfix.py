@@ -58,6 +58,7 @@ HOLE = None
 UHR = None
 SCHLAF = None
 GEHEIM = set()
+RUN = None
 
 PS = "prepper_sdr.py"
 DASH = "dashboard.py"
@@ -686,6 +687,25 @@ def anwenden(root, dry, kein, live, boot_max=None):
         ausgabe("Code schon angewandt; --kein-neustart: Dienste laufen weiter")
         return 0
     backups = {}
+    if schon:
+        try:
+            for name in (PS, DASH):
+                kand = sorted(f for f in os.listdir(root) if f.startswith(name + ".bak-11dfix-"))
+                for f in reversed(kand):
+                    b = open(os.path.join(root, f), "rb").read()
+                    if (sha256(b), len(b)) == START[name]:
+                        raws[name] = b
+                        backups[name] = os.path.join(root, f)
+                        ausgabe("Rollback-Quelle %s" % f)
+                        break
+            if len(backups) != 2:
+                raws.clear()
+                backups.clear()
+                ausgabe("Hinweis: kein passendes Backup fuer Rollback gefunden")
+        except Exception as exc:
+            raws.clear()
+            backups.clear()
+            ausgabe("Hinweis: Backup-Suche fehlgeschlagen: %s" % type(exc).__name__)
     if not schon:
         for name in (PS, DASH):
             if stands[name] == ENDE[name]:
