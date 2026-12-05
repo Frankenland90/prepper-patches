@@ -235,8 +235,48 @@ def werkzeug_finden(name, basis, extra=None):
     return None
 
 
-def flugfunk_prozesse(proc="/proc"):
-    """Pids des Produktiv-rtl_airband (Konfig flugfunk.conf). Nur lesen."""
+def _conf_pfad(teile, roh):
+    """Absoluter Pfad einer argv-Datei, oder None."""
+    try:
+        s = roh.decode("utf-8", "surrogateescape") if isinstance(roh, (bytes, bytearray)) else str(roh)
+        if not s or s.startswith("-"):
+            return None
+        return os.path.normpath(os.path.abspath(s))
+    except Exception:
+        return None
+
+
+def _airband_conf(teile, conf):
+    """True, wenn die Kommandozeile rtl_airband ist und zur angegebenen flugfunk.conf gehoert.
+    conf = Datei oder Ordner (dann <ordner>/flugfunk.conf). Ohne conf: jede .../flugfunk.conf (nur Fallback)."""
+    try:
+        if not any(b"rtl_airband" in (t or b"") for t in teile):
+            return False
+        kandidaten = []
+        for i, t in enumerate(teile):
+            if t in (b"-c", b"--config") and i + 1 < len(teile):
+                kandidaten.append(teile[i + 1])
+            elif t and (t.endswith(b"flugfunk.conf") or t == b"flugfunk.conf"):
+                kandidaten.append(t)
+        if not kandidaten:
+            return False
+        if not conf:
+            return True
+        ziel = os.path.normpath(os.path.abspath(conf))
+        if os.path.isdir(ziel):
+            ziel = os.path.join(ziel, "flugfunk.conf")
+        for k in kandidaten:
+            p = _conf_pfad(teile, k)
+            if p and p == ziel:
+                return True
+        return False
+    except Exception:
+        return False
+
+
+def flugfunk_prozesse(proc="/proc", conf=None):
+    """Pids von rtl_airband mit der Flugfunk-Konfig. Nur lesen.
+    conf (Datei oder Basisordner) waehlt genau diese Instanz; ohne conf jede .../flugfunk.conf."""
     out = []
     try:
         for name in os.listdir(proc):
@@ -247,7 +287,7 @@ def flugfunk_prozesse(proc="/proc"):
                     teile = fh.read().split(b"\0")
             except OSError:
                 continue
-            if any(b"rtl_airband" in t for t in teile) and any(t.endswith(b"flugfunk.conf") for t in teile):
+            if _airband_conf(teile, conf):
                 out.append(int(name))
     except OSError:
         pass
@@ -734,8 +774,9 @@ def phase(name):
         TESTHOOK(name)
 
 
-def ablauf(args, basis, werkzeug_dir=None, procroot="/proc", sysroot="/sys/bus/usb/devices", ohne_hash=False, kurz=False):
-    """-> exit code. Raeumt in jedem Fall auf."""
+def ablauf(args, basis, werkzeug_dir=None, procroot="/proc", sysroot="/sys/bus/usb/devices", ohne_hash=False, kurz=False, tmp_wurzel=None):
+    """-> exit code. Raeumt in jedem Fall auf.
+    tmp_wurzel: nur Selbsttest (Temp-Dateien im Testordner); im Echtlauf ungesetzt -> /dev/shm oder Standard-Temp."""
     t_start = time.time()
     p("=== Flugfunk-Fenster-Test: 121,500 + 123,080 MHz in einem Fenster ===")
     ok, zl, hook, text_ff = guard(basis, ohne_hash)
@@ -766,7 +807,8 @@ def ablauf(args, basis, werkzeug_dir=None, procroot="/proc", sysroot="/sys/bus/u
         p("STOP: Werkzeug fehlt: %s. Es wird nichts installiert. Nichts veraendert." % ", ".join(fehlt))
         return 3
     da = stick_im_sysfs(serial, sysroot)
-    laeuft = flugfunk_prozesse(procroot)
+    ff_conf = os.path.join(basis, "flugfunk.conf")
+    laeuft = flugfunk_prozesse(procroot, conf=ff_conf)
     pause_pf = os.path.join(basis, PAUSE_NAME)
     pz = Pause(basis, args.max_min * 60.0)
     p("  Flugfunk-Stick: %s, Rolle Flugfunk, Verstaerkung %d dB; rtl_airband des Flugfunks: %s" % (
@@ -794,7 +836,8 @@ def ablauf(args, basis, werkzeug_dir=None, procroot="/proc", sysroot="/sys/bus/u
     code = 2
     ergebnis = {}
     try:
-        tmp_wurzel = "/dev/shm" if os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK) else None
+        if tmp_wurzel is None:
+            tmp_wurzel = "/dev/shm" if os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK) else None
         tmp = tempfile.mkdtemp(prefix="ffenster-", dir=tmp_wurzel)
         os.chmod(tmp, 0o700)
         STATE["tmp"] = tmp
@@ -804,7 +847,7 @@ def ablauf(args, basis, werkzeug_dir=None, procroot="/proc", sysroot="/sys/bus/u
         t = time.time()
         frei = False
         while time.time() - t < args.frei_s:
-            if not flugfunk_prozesse(procroot):
+            if not flugfunk_prozesse(procroot, conf=ff_conf):
                 frei = True
                 break
             time.sleep(0.5)
@@ -923,6 +966,7 @@ def ablauf(args, basis, werkzeug_dir=None, procroot="/proc", sysroot="/sys/bus/u
 
 def aufraeumen(basis, pz, tmp, procroot, wieder_s, pruefen):
     """Immer: Kindprozesse beenden, Pausendatei weg, Temp-Ordner loeschen, Wiederanlauf pruefen."""
+    ff_conf = os.path.join(basis, "flugfunk.conf")
     try:
         kinder_beenden()
     except BaseException:
@@ -942,7 +986,7 @@ def aufraeumen(basis, pz, tmp, procroot, wieder_s, pruefen):
     if pruefen != "ja":
         return
     while time.time() - t < wieder_s:
-        if flugfunk_prozesse(procroot):
+        if flugfunk_prozesse(procroot, conf=ff_conf):
             p("Wiederherstellung: Pausendatei entfernt, Temp-Audio geloescht, Flugfunk empfaengt wieder (nach %d s)." % (time.time() - t))
             return
         time.sleep(1.0)
@@ -1161,14 +1205,42 @@ def selftest():
     finally:
         shutil.rmtree(d, ignore_errors=True)
 
+    print("selftest: Prozessfilter (nur die flugfunk.conf der Basis, fremder rtl_airband zaehlt nicht) ...", flush=True)
+    pr = tempfile.mkdtemp(prefix="fft-proc-")
+    try:
+        def _put(pid, args):
+            os.makedirs(os.path.join(pr, str(pid)))
+            with open(os.path.join(pr, str(pid), "cmdline"), "wb") as fh:
+                fh.write(b"\0".join(args) + b"\0")
+        eigen = os.path.join(pr, "basis", "flugfunk.conf")
+        fremd = os.path.join(pr, "anders", "flugfunk.conf")
+        os.makedirs(os.path.dirname(eigen))
+        os.makedirs(os.path.dirname(fremd))
+        _put(11, [b"/usr/local/bin/rtl_airband", b"-f", b"-c", eigen.encode()])
+        _put(22, [b"/usr/local/bin/rtl_airband", b"-f", b"-c", fremd.encode()])
+        _put(33, [b"/somewhere/rtl_airband", b"-f"])
+        _put(44, [sys.executable.encode(), b"-c", b"import time; time.sleep(600)", b"rtl_airband", eigen.encode()])
+        _put(55, [b"sleep", b"600"])
+        assert flugfunk_prozesse(pr, conf=eigen) == [11, 44], flugfunk_prozesse(pr, conf=eigen)
+        assert flugfunk_prozesse(pr, conf=os.path.dirname(eigen)) == [11, 44]
+        assert flugfunk_prozesse(pr, conf=fremd) == [22]
+        assert 22 not in flugfunk_prozesse(pr, conf=eigen) and 33 not in flugfunk_prozesse(pr, conf=eigen)
+        assert 11 in flugfunk_prozesse(pr) and 22 in flugfunk_prozesse(pr)  # ohne conf: beide flugfunk.conf
+    finally:
+        shutil.rmtree(pr, ignore_errors=True)
+
     print("selftest: Gesamtablauf mit Attrappen (Pause, Spektrum, Fenster, Aufraeumen) ...", flush=True)
     d = tempfile.mkdtemp(prefix="fft-self-")
     sim = None
+    fremd_proc = None
+    fremd_sleep_proc = None
     try:
         basis = os.path.join(d, "basis")
         binv = os.path.join(d, "bin")
+        tmpw = os.path.join(d, "tmp")
         os.makedirs(basis)
         os.makedirs(binv)
+        os.makedirs(tmpw)
         open(os.path.join(basis, "flugfunk.py"), "w").write('GAIN = 40\nSERIAL = "12345678"\n# %s\n' % HOOK_MARKER)
         open(os.path.join(basis, "prepper_sdr.py"), "w").write("#\n")
         json.dump({"rolle": "flugfunk", "serial": "12345678", "gain": 40}, open(os.path.join(basis, ROLLE_NAME), "w"))
@@ -1181,44 +1253,87 @@ def selftest():
             os.chmod(pf, 0o755)
         open(os.path.join(d, "sim.py"), "w").write(SIM)
 
+        def ffproc():
+            return flugfunk_prozesse(conf=os.path.join(basis, "flugfunk.conf"))
+
         def start_sim(sek=90):
             return subprocess.Popen([sys.executable, os.path.join(d, "sim.py"), basis, str(sek)])
+
+        def lauf(*a, **k):
+            kw = dict(sysroot=os.path.join(d, "sys"), tmp_wurzel=tmpw)
+            kw.update(k)
+            return ablauf(*a, **kw)
+
+        # Fremder Prozess namens rtl_airband, parallel zum Selftest (wie ein echter Empfaenger auf dem Pi).
+        # 1) Kopie von sleep, nur der Name rtl_airband. 2) gleicher Aufruf wie der Flugfunk (-f -c .../flugfunk.conf),
+        #    aber eine andere Konfigdatei (genau der Fall, der auf dem Pi den alten Selftest stoerte).
+        fremd_dir = os.path.join(d, "fremd")
+        os.makedirs(os.path.join(fremd_dir, "cfg"))
+        fremd_conf = os.path.join(fremd_dir, "cfg", "flugfunk.conf")
+        open(fremd_conf, "w").write("# fremd, nicht die Test-Basis\n")
+        src_sleep = shutil.which("sleep") or "/usr/bin/sleep"
+        fremd_sleep = os.path.join(fremd_dir, "rtl_airband")
+        shutil.copy2(src_sleep, fremd_sleep)
+        os.chmod(fremd_sleep, 0o755)
+        fremd_wrap = os.path.join(fremd_dir, "bin")
+        os.makedirs(fremd_wrap)
+        fremd_bin = os.path.join(fremd_wrap, "rtl_airband")
+        with open(fremd_bin, "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\n%s 600\n" % src_sleep)  # kein exec: argv (-f -c konfig) und Name bleiben erhalten
+        os.chmod(fremd_bin, 0o755)
+        fremd_proc = subprocess.Popen(
+            [fremd_bin, "-f", "-c", fremd_conf],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+        )
+        fremd_sleep_proc = subprocess.Popen(
+            [fremd_sleep, "600"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+        )
+        time.sleep(0.2)
+        assert fremd_proc.poll() is None, "fremder rtl_airband (mit flugfunk.conf) ist nicht gelaufen"
+        assert fremd_sleep_proc.poll() is None, "fremder rtl_airband (sleep-Kopie) ist nicht gelaufen"
+        assert fremd_proc.pid not in ffproc() and fremd_sleep_proc.pid not in ffproc(), "fremder rtl_airband darf nicht als Flugfunk der Test-Basis zaehlen"
+        assert fremd_proc.pid in flugfunk_prozesse(conf=fremd_conf), "Filter muss den fremden Prozess ueber seine eigene Konfig finden"
+
         sim = start_sim()
         t = time.time()
-        while not flugfunk_prozesse() and time.time() - t < 10:
+        while not ffproc() and time.time() - t < 10:
             time.sleep(0.2)
-        assert flugfunk_prozesse(), "Attrappe startet nicht"
+        assert ffproc(), "Attrappe startet nicht"
+        assert fremd_proc.poll() is None and fremd_sleep_proc.poll() is None
+        assert fremd_proc.pid not in ffproc() and fremd_sleep_proc.pid not in ffproc()
         # Hash-Guard: falscher Stand ohne ohne_hash -> Stop, nichts geschrieben
         puffer = io.StringIO()
         with contextlib.redirect_stdout(puffer):
-            rc = ablauf(_args(), basis, binv, sysroot=os.path.join(d, "sys"), ohne_hash=False)
+            rc = lauf(_args(), basis, binv, ohne_hash=False)
         assert rc == 3 and "ABWEICHUNG" in puffer.getvalue() and not os.path.exists(os.path.join(basis, PAUSE_NAME))
         # dry-run
         puffer = io.StringIO()
         with contextlib.redirect_stdout(puffer):
-            rc = ablauf(_args(dry_run=True), basis, binv, sysroot=os.path.join(d, "sys"), ohne_hash=True)
-        assert rc == 0 and "DRY-RUN" in puffer.getvalue() and not os.path.exists(os.path.join(basis, PAUSE_NAME)) and flugfunk_prozesse()
+            rc = lauf(_args(dry_run=True), basis, binv, ohne_hash=True)
+        assert rc == 0 and "DRY-RUN" in puffer.getvalue() and not os.path.exists(os.path.join(basis, PAUSE_NAME)) and ffproc()
         # ohne Haken: Stop ohne Wirkung
         ff0 = open(os.path.join(basis, "flugfunk.py")).read()
         open(os.path.join(basis, "flugfunk.py"), "w").write("GAIN = 40\n")
         puffer = io.StringIO()
         with contextlib.redirect_stdout(puffer):
-            rc = ablauf(_args(), basis, binv, sysroot=os.path.join(d, "sys"), ohne_hash=True)
-        assert rc == 3 and "FEHLT" in puffer.getvalue() and flugfunk_prozesse() and not os.path.exists(os.path.join(basis, PAUSE_NAME))
+            rc = lauf(_args(), basis, binv, ohne_hash=True)
+        assert rc == 3 and "FEHLT" in puffer.getvalue() and ffproc() and not os.path.exists(os.path.join(basis, PAUSE_NAME))
         open(os.path.join(basis, "flugfunk.py"), "w").write(ff0)
         # voller Lauf
         puffer = io.StringIO()
         with contextlib.redirect_stdout(puffer):
-            rc = ablauf(_args(), basis, binv, sysroot=os.path.join(d, "sys"), ohne_hash=True)
+            rc = lauf(_args(), basis, binv, ohne_hash=True)
         out = puffer.getvalue()
         assert rc == 0, out
         assert "EMPFEHLUNG: JA" in out and "122,290 MHz" in out, out
         assert "120,000" in out and "125,000" in out and "12345678" not in out, out
         assert not os.path.exists(os.path.join(basis, PAUSE_NAME)), "Pausendatei blieb"
-        assert flugfunk_prozesse(), "Flugfunk-Attrappe lief nicht wieder"
+        assert ffproc(), "Flugfunk-Attrappe lief nicht wieder"
         assert not [x for x in os.listdir(basis) if "tmp-" in x]
-        assert not [x for x in os.listdir("/dev/shm" if os.path.isdir("/dev/shm") else tempfile.gettempdir()) if x.startswith("ffenster-")], "Temp blieb"
+        assert not [x for x in os.listdir(tmpw) if x.startswith("ffenster-")], "Temp blieb im Testordner"
         assert not KINDER
+        assert fremd_proc.poll() is None and fremd_sleep_proc.poll() is None, "fremder rtl_airband wurde beendet"
         # Abbruch mitten im Fenstertest (wie Ctrl-C)
         def haken(ph):
             if ph == "demod:fenster":
@@ -1226,46 +1341,47 @@ def selftest():
         TESTHOOK = haken
         puffer = io.StringIO()
         with contextlib.redirect_stdout(puffer):
-            rc = ablauf(_args(), basis, binv, sysroot=os.path.join(d, "sys"), ohne_hash=True)
+            rc = lauf(_args(), basis, binv, ohne_hash=True)
         TESTHOOK = None
         out = puffer.getvalue()
         assert rc == 130 and "ABBRUCH" in out and "Flugfunk empfaengt wieder" in out, out
-        assert not os.path.exists(os.path.join(basis, PAUSE_NAME)) and flugfunk_prozesse() and not KINDER
-        assert not [x for x in os.listdir("/dev/shm" if os.path.isdir("/dev/shm") else tempfile.gettempdir()) if x.startswith("ffenster-")]
+        assert not os.path.exists(os.path.join(basis, PAUSE_NAME)) and ffproc() and not KINDER
+        assert not [x for x in os.listdir(tmpw) if x.startswith("ffenster-")]
+        assert fremd_proc.poll() is None and fremd_sleep_proc.poll() is None, "fremder rtl_airband wurde beendet"
         # Haken ohne Wirkung (Attrappe gestoppt, Prozess laeuft weiter): keine Beendigung durch das Skript
         sim.terminate()
         sim.wait()
         sim = None
-        for pid in flugfunk_prozesse():
+        for pid in ffproc():
             os.kill(pid, signal.SIGTERM)
         t = time.time()
-        while flugfunk_prozesse() and time.time() - t < 5:
+        while ffproc() and time.time() - t < 5:
             time.sleep(0.2)
         # Fremde Pausendatei blockiert
         atomar_schreiben(os.path.join(basis, PAUSE_NAME), {"bis": time.time() + 100, "von": "anderer", "id": "fremd"})
         puffer = io.StringIO()
         with contextlib.redirect_stdout(puffer):
-            rc = ablauf(_args(), basis, binv, sysroot=os.path.join(d, "sys"), ohne_hash=True)
+            rc = lauf(_args(), basis, binv, ohne_hash=True)
         assert rc == 3 and "anderen Aufrufers" in puffer.getvalue()
         assert json_lesen(os.path.join(basis, PAUSE_NAME))["id"] == "fremd"
         os.unlink(os.path.join(basis, PAUSE_NAME))
         # Pause stirbt mit dem Skript (kill -9): Datei laeuft von selbst ab, Flugfunk laeuft weiter
         sim = start_sim(30)
         t = time.time()
-        while not flugfunk_prozesse() and time.time() - t < 5:
+        while not ffproc() and time.time() - t < 5:
             time.sleep(0.2)
         pz = Pause(basis, 600, ttl=1.5, beat=0.5)
         pz.start()
         t = time.time()
-        while flugfunk_prozesse() and time.time() - t < 5:
+        while ffproc() and time.time() - t < 5:
             time.sleep(0.2)
-        assert not flugfunk_prozesse(), "Pause wirkt nicht"
+        assert not ffproc(), "Pause wirkt nicht"
         pz.ende.set()
         pz.aktiv = False        # Heartbeat tot, Datei bleibt (wie kill -9)
         t = time.time()
-        while not flugfunk_prozesse() and time.time() - t < 8:
+        while not ffproc() and time.time() - t < 8:
             time.sleep(0.2)
-        assert flugfunk_prozesse(), "Flugfunk lief nach Ablauf der Pause nicht von selbst weiter"
+        assert ffproc(), "Flugfunk lief nach Ablauf der Pause nicht von selbst weiter"
         os.unlink(os.path.join(basis, PAUSE_NAME))
         # Obergrenze: Datei wird nach dem Deckel nicht mehr verlaengert
         pz = Pause(basis, 1.0, ttl=1.0, beat=0.3)
@@ -1274,16 +1390,32 @@ def selftest():
         assert float(json_lesen(os.path.join(basis, PAUSE_NAME))["bis"]) < time.time(), "Deckel greift nicht"
         pz.stop()
         assert not os.path.exists(os.path.join(basis, PAUSE_NAME))
+        assert fremd_proc.poll() is None and fremd_sleep_proc.poll() is None, "fremder rtl_airband muss den ganzen Selftest ueberleben"
     finally:
         TESTHOOK = None
         kinder_beenden()
-        for pid in flugfunk_prozesse():
-            try:
-                os.kill(pid, signal.SIGTERM)
-            except OSError:
-                pass
+        try:
+            for pid in ffproc():
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except OSError:
+                    pass
+        except Exception:
+            pass
         if sim is not None:
-            sim.terminate()
+            try:
+                sim.terminate()
+            except Exception:
+                pass
+        for pr in (fremd_proc, fremd_sleep_proc):
+            if pr is not None and pr.poll() is None:
+                try:
+                    os.killpg(os.getpgid(pr.pid), signal.SIGTERM)
+                except Exception:
+                    try:
+                        pr.terminate()
+                    except Exception:
+                        pass
         time.sleep(0.5)
         shutil.rmtree(d, ignore_errors=True)
     print("selftest: ok", flush=True)
