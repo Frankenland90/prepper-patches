@@ -15,14 +15,16 @@ Phase 2 (nur wenn Phase 1 sauber): neue Seriennummer aus sysfs lesen (wird NIE a
   durch die neue ersetzen (Textersatz, Rest der Datei byte-gleich; ggf. stick2.serial/sdr_serials.local.json nur wenn sie dieselbe alte SN
   tragen), Backup sdr_config.json.bak-stick2neu-<zeit>, atomar, nur prepper-sdr neu starten (ACARS/VDL2 und RDS laufen im Hobby-Planer
   von prepper-sdr, kein eigener Dienst; das Dashboard liest die Datei per mtime und braucht keinen Neustart).
-  Danach: /api/sdr/status devs: Stick 2 (Rolle hobby) aktiv; Airspy/Stick 1/Stick 3 unveraendert; Journal ohne Traceback, acarsDatalink aktiv;
+  Danach: frischer SDR-Status (bis 180 s, Zeitstempel/Quelle nach Neustart; /api/sdr/status liegt unter 'status', Live-Stand oft in lagezentrum.db):
+  Stick 2 (Rolle hobby, Planer s3) aktiv; Airspy/Stick 1/Stick 3 unveraendert; Journal ohne Traceback, acarsDatalink aktiv;
   ACARS/VDL2-Decoder (Information, laeuft nur im Slot); alle Seiten/APIs 200 (sequentiell); Lage unveraendert; Flugfunk wieder da.
   Auto-Rollback (sdr_config.json zurueck, prepper-sdr neu starten).
 HARTE REGELN: kein USB-Reset, kein unbind/authorized/usbreset, nichts an Eaton-USV (1-1 Port 3), Airspy (1-1 Port 4) oder USB3-Hub 2.
   Das Skript ruft nur journalctl/dmesg/vcgencmd/lsusb/pgrep (lesen) und systemctl restart prepper-sdr auf. Keine Seriennummern in Ausgaben.
   Keine Zeitsperre. Nichts auf GitHub.
 Optionen: --selftest (venv-Umschaltung) --nur-diagnose (nur Phase 1) --dry-run (Phase 1+2 ohne Schreiben/Neustart) --warte S (Standard 120)
-  --port PFAD (Standard 1-1.1.4.4) --trotzdem (Phase 2 auch bei Warnungen, aber nie ohne Geraet am Port) --kein-neustart --basis DIR"""
+  --port PFAD (Standard 1-1.1.4.4) --trotzdem (Phase 2 auch bei Warnungen, aber nie ohne Geraet am Port) --kein-neustart --basis DIR
+  --phase2-only (Phase 1 kurz: Portpruefung 5 s, Stick steckt schon; sonst wie der volle Lauf)"""
 from __future__ import annotations
 
 import argparse
@@ -32,6 +34,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -55,7 +58,7 @@ VENV_PY = "/home/fmg/prepper-dashboard/venv/bin/python"
 PORT_SOLL = "1-1.1.4.4"
 WARTE_GERAET_S = int(os.environ.get("STICK2NEU_WARTE_S") or 120)
 STAB_S = int(os.environ.get("STICK2NEU_STAB_S") or 15)
-WARTE_SDR_S = int(os.environ.get("STICK2NEU_SDR_S") or 150)
+WARTE_SDR_S = int(os.environ.get("STICK2NEU_SDR_S") or 180)
 WARTE_FF_S = int(os.environ.get("STICK2NEU_FF_S") or 90)
 ACARS_BEOB_S = int(os.environ.get("STICK2NEU_ACARS_S") or 180)
 BOOT_MAX_S = int(os.environ.get("STICK2NEU_BOOT_MAX") or 240)
@@ -797,25 +800,209 @@ def warte_loading(maxs):
 
 
 def sdr_status():
+    """Rohantwort von /api/sdr/status (Huelle mit 'status', 'age_s', 'now' - nicht der Registerstand selbst)."""
     code, body = hole("/api/sdr/status", END_TIMEOUT)
     j = json_von(body) if code == "200" else {}
     return j
 
 
+def status_kern(st):
+    """Echten Registerstand aus der API-Huelle oder aus einer flachen Datei/DB holen."""
+    if not isinstance(st, dict) or not st:
+        return {}
+    innen = st.get("status")
+    if isinstance(innen, dict) and (
+        innen.get("devs") is not None or innen.get("t") is not None
+        or innen.get("dual") is not None or innen.get("s3") is not None or innen.get("air") is not None
+    ):
+        return innen
+    return st
+
+
+def status_t(st):
+    """Zeitstempel des Registerstands (innen 't', sonst 0). Nicht das 'now' der API-Huelle."""
+    k = status_kern(st) if isinstance(st, dict) else {}
+    t = k.get("t")
+    try:
+        if t is not None and not isinstance(t, bool):
+            v = float(t)
+            if v > 0:
+                return v
+    except (TypeError, ValueError):
+        pass
+    return 0.0
+
+
+def status_fresh(st, t_restart):
+    """Nur ein Stand mit Zeitstempel nach dem Neustart gilt als frisch. Fehlt 't', weiter warten."""
+    t = status_t(st)
+    return bool(t) and t >= float(t_restart) - 2
+
+
+def lese_status_datei(root):
+    raw, obj = lese_json(os.path.join(root, "sdr_status.json"))
+    try:
+        mt = os.path.getmtime(os.path.join(root, "sdr_status.json"))
+    except OSError:
+        mt = 0.0
+    return (obj if isinstance(obj, dict) else None), mt
+
+
+def lese_status_db(root):
+    """Live-Stand aus lagezentrum.db (sqlC: JSON ist oft nur 10-min-Notkopie). Nur lesen, nie anlegen."""
+    pfad = os.path.join(root, "lagezentrum.db")
+    try:
+        if not os.path.exists(pfad):
+            return None, 0.0
+        from urllib.parse import quote
+        con = sqlite3.connect("file:%s?mode=ro" % quote(os.path.abspath(pfad)), uri=True, timeout=1.0)
+        try:
+            con.execute("PRAGMA busy_timeout=1000")
+            r = con.execute("SELECT ts, src_t, json FROM state WHERE key=?", ("sdr_status",)).fetchone()
+        finally:
+            con.close()
+        if not r:
+            return None, 0.0
+        obj = json.loads(r[2])
+        ts = float(r[1] or r[0] or 0)
+        return (obj if isinstance(obj, dict) else None), ts
+    except Exception:
+        return None, 0.0
+
+
+def sammeln_status(root, t_restart):
+    """Neuester unverhuellter Stand. Quelle: db (sqlC), Datei (Notkopie), API (SNs dort maskiert).
+    -> (kern, quelle, frisch, roh_fuer_sn)  roh_fuer_sn ist None bei der API."""
+    kand = []
+    db, dbt = lese_status_db(root)
+    if db:
+        kand.append((max(status_t(db), dbt or 0), "db", status_kern(db), db))
+    fi, fmt = lese_status_datei(root)
+    if fi:
+        kand.append((max(status_t(fi), fmt or 0), "datei", status_kern(fi), fi))
+    api = sdr_status()
+    if api:
+        kand.append((status_t(api), "api", status_kern(api), None))
+    if not kand:
+        return {}, None, False, None
+    kand.sort(key=lambda x: x[0])
+    _t, quelle, kern, roh = kand[-1]
+    if roh is None:
+        for _t2, _q, _k, r in reversed(kand):
+            if r is not None:
+                roh = r
+                break
+    return kern, quelle, status_fresh(kern, t_restart), roh
+
+
 def dev_zustand(st):
-    """{rolle: {'state','present'}} aus st['devs'] (ohne Seriennummern). Geraete ohne Rolle unter ''."""
+    """{rolle: {'state','present','name','active'}} aus dem unverhuellten Register (st['devs']). Ohne Rolle unter ''."""
+    kern = status_kern(st)
     out = {}
     unbekannt = []
-    for e in st.get("devs") or []:
+    for e in kern.get("devs") or []:
         if not isinstance(e, dict):
             continue
         r = e.get("role") or ""
+        row = {"state": str(e.get("state") or ""), "present": bool(e.get("present")),
+               "name": str(e.get("name") or ""), "active": str(e.get("active") or "")}
         if r:
-            out[r] = {"state": str(e.get("state")), "present": bool(e.get("present")), "name": str(e.get("name") or "")}
+            out[r] = row
         else:
-            unbekannt.append({"state": str(e.get("state")), "name": str(e.get("name") or "")})
+            unbekannt.append(row)
     out[""] = unbekannt
     return out
+
+
+def sn_im_stand(obj, sn):
+    """Steht die (nicht ausgegebene) Seriennummer irgendwo im unverhuellten Stand? API nicht verwenden (maskiert)."""
+    if not sn or not isinstance(obj, dict):
+        return False
+    want = str(sn).strip()
+    if not want:
+        return False
+
+    def walk(o, d=0):
+        if d > 8:
+            return False
+        if isinstance(o, dict):
+            for k, v in o.items():
+                if str(k).lower() in ("serial", "sn", "sn1", "sn2", "sn3", "sn4") and str(v).strip() == want:
+                    return True
+                if walk(v, d + 1):
+                    return True
+        elif isinstance(o, list):
+            for x in o:
+                if walk(x, d + 1):
+                    return True
+        elif isinstance(o, (str, int)) and not isinstance(o, bool) and str(o).strip() == want:
+            return False
+        return False
+
+    return walk(obj)
+
+
+def journal_maske(z):
+    """Bekannte SNs maskieren, danach jede Ziffernfolge ab 6 Stellen (und lange Hex-SNs) durch *** ersetzen."""
+    t = maske(z)
+    t = re.sub(r"\d{6,}", "***", t)
+    return re.sub(r"\b[0-9A-Fa-f]{8,}\b", "***", t)
+
+
+def journal_gefiltert(zeilen, n=40):
+    if not zeilen:
+        return []
+    treffer = [z for z in zeilen if re.search(r"stick|dev|serial|hobby|acars|vdl|rtl|sdrair|register|geraet|nicht angeschlossen|fehl", z, re.I)]
+    return treffer[-n:]
+
+
+def register_diagnose(kern, roh_sn, neu_sn, zeilen, quelle=None, frisch=False, fehler=None):
+    """Bei Fehlschlag: Register ohne Seriennummern, ob neue SN gefunden, letzte gefilterte Journalzeilen."""
+    if fehler:
+        for f in fehler:
+            ausgabe("STOP " + f)
+    ausgabe("  Diagnose Register%s%s:" % (
+        (" Quelle %s" % quelle) if quelle else "",
+        (", frisch" if frisch else ", NICHT frisch (Zeitstempel vor dem Neustart oder fehlend)")))
+    devs = (kern or {}).get("devs") if isinstance(kern, dict) else None
+    if not devs:
+        ausgabe("    (kein devs-Feld - Status leer, noch nicht geschrieben, oder falsche Struktur)")
+    else:
+        for e in devs:
+            if not isinstance(e, dict):
+                continue
+            extra = []
+            for k in ("hint", "err", "role_txt"):
+                if e.get(k):
+                    extra.append(maske_streng(str(e.get(k)))[:80])
+            ausgabe("    %s  Rolle %s  Zustand %s  vorhanden %s  Kanal %s%s" % (
+                e.get("name") or "?", e.get("role") or "ohne Rolle", e.get("state") or "?",
+                "ja" if e.get("present") else "nein", e.get("active") or "-",
+                ("  (%s)" % "; ".join(extra) if extra else "")))
+    if isinstance(kern, dict):
+        for k in ("err", "pin_err"):
+            if kern.get(k):
+                ausgabe("    Status.%s: %s" % (k, maske_streng(str(kern[k])[:160])))
+        air = kern.get("air") if isinstance(kern.get("air"), dict) else {}
+        if air.get("err"):
+            ausgabe("    Register-Hinweise: %s" % maske_streng("; ".join(str(x) for x in air["err"])[:240]))
+        s3 = kern.get("s3") if isinstance(kern.get("s3"), dict) else {}
+        if s3:
+            ausgabe("    Planer s3 (Stick 2 / Rolle hobby): Zustand pin_err=%s aktiv=%s err=%s" % (
+                "ja" if s3.get("pin_err") else "nein", s3.get("active") or "-", maske_streng(str(s3.get("err") or "-"))[:80]))
+    if sn_im_stand(roh_sn, neu_sn):
+        txt = "ja"
+    elif roh_sn is None:
+        txt = "nicht in unmaskierter Quelle pruefbar (API maskiert Seriennummern)"
+    else:
+        txt = "nein"
+    ausgabe("  Neue Seriennummer im Register gefunden: %s" % txt)
+    filt = journal_gefiltert(zeilen, 40)
+    ausgabe("  Letzte %d Journalzeilen (gefiltert auf stick/dev/serial/hobby/acars, SN maskiert):" % len(filt))
+    if not filt:
+        ausgabe("    (keine passenden Zeilen)")
+    for z in filt:
+        ausgabe("    " + journal_maske(z)[:200])
 
 
 def lage_stand():
@@ -859,45 +1046,63 @@ def endpruefung(pfade, vorher):
 
 # ---------------------------------------------------------------- Phase 2
 
-def pruefe_dienste_nachher(vor, seit, t_restart, mit_acarszeile=True):
-    """Warten auf prepper-sdr aktiv, Journal ohne Traceback, acarsDatalink aktiv, devs-Zustaende wie erwartet. -> (ok, info)"""
+def _bewerte_register(nach, vor):
+    """Frischer Registerstand gegen Erwartung. -> Fehlerliste (leer = ok)."""
+    fehler = []
+    s2 = nach.get(ROLLE_STICK2)
+    if not s2 or s2["state"] != "aktiv" or not s2["present"]:
+        fehler.append("Stick 2 (Rolle %s) nicht aktiv: %s" % (ROLLE_STICK2, (s2 or {}).get("state", "nicht im Register")))
+    for rolle, v in vor.items():
+        if rolle in ("", ROLLE_STICK2):
+            continue
+        n = nach.get(rolle)
+        if not n or n["state"] != v["state"] or n["present"] != v["present"]:
+            fehler.append("%s (Rolle %s) vorher '%s', jetzt '%s'" % (v["name"], rolle, v["state"], (n or {}).get("state", "fehlt")))
+    return fehler
+
+
+def pruefe_dienste_nachher(vor, seit, t_restart, mit_acarszeile=True, root=BASIS, neu_sn=None):
+    """Warten bis 180 s auf frischen SDR-Status nach dem Neustart, dann Register pruefen. -> ok"""
     t0 = jetzt()
-    fehler = None
+    letzter_hinweis = t0 - 15
+    kern = {}
+    quelle, frisch, roh = None, False, None
+    nach, fehler, akt = None, None, False
     while True:
         zeilen = journal_dienst(D_SDR, seit)
         props = unit_props(D_SDR)
         if zeilen is not None and any("Traceback" in z for z in zeilen):
             ausgabe("STOP %s: Traceback im Journal seit Neustart" % D_SDR)
+            register_diagnose(kern, roh, neu_sn, zeilen, quelle, frisch)
             return False
         if props.get("ActiveState") in ("failed", "inactive"):
             ausgabe("STOP %s: %s" % (D_SDR, props.get("ActiveState")))
+            register_diagnose(kern, roh, neu_sn, zeilen, quelle, frisch)
             return False
-        st = sdr_status()
-        stale = bool(st.get("t")) and float(st.get("t") or 0) < t_restart - 2
-        nach = dev_zustand(st) if st and not stale else None
+        kern, quelle, frisch, roh = sammeln_status(root, t_restart)
+        nach = dev_zustand(kern) if frisch and kern else None
         akt = bool(zeilen is not None and any("acarsDatalink aktiv" in z for z in zeilen)) or not mit_acarszeile
         if nach is not None and props.get("ActiveState") == "active" and akt:
-            fehler = []
-            s2 = nach.get(ROLLE_STICK2)
-            if not s2 or s2["state"] != "aktiv" or not s2["present"]:
-                fehler.append("Stick 2 (Rolle %s) nicht aktiv: %s" % (ROLLE_STICK2, (s2 or {}).get("state", "nicht im Register")))
-            for rolle, v in vor.items():
-                if rolle in ("", ROLLE_STICK2):
-                    continue
-                n = nach.get(rolle)
-                if not n or n["state"] != v["state"] or n["present"] != v["present"]:
-                    fehler.append("%s (Rolle %s) vorher '%s', jetzt '%s'" % (v["name"], rolle, v["state"], (n or {}).get("state", "fehlt")))
+            fehler = _bewerte_register(nach, vor)
             if not fehler:
                 ausgabe("%s aktiv nach %.0f s, NRestarts %s; Stick 2 (Rolle %s) aktiv; Airspy/Stick 1/Stick 3 unveraendert%s" % (
                     D_SDR, jetzt() - t0, props.get("NRestarts"), ROLLE_STICK2, "; 'acarsDatalink aktiv' im Journal" if mit_acarszeile else ""))
                 return True
-        if jetzt() - t0 > WARTE_SDR_S:
-            if fehler:
-                for f in fehler:
-                    ausgabe("STOP " + f)
+        if jetzt() - letzter_hinweis >= 15:
+            s2txt = ((nach or {}).get(ROLLE_STICK2) or {}).get("state") if nach else None
+            if not frisch:
+                warum = "kein Stand" if not kern else "Zeitstempel vor dem Neustart (Quelle %s)" % (quelle or "?")
             else:
-                ausgabe("STOP %s: nach %d s nicht vollstaendig (Dienst %s, Status-API %s, acarsDatalink-Zeile %s)" % (
-                    D_SDR, WARTE_SDR_S, props.get("ActiveState"), "veraltet/leer" if nach is None else "ok", "da" if akt else "fehlt"))
+                warum = "Stick 2: %s" % (s2txt or "nicht im Register")
+            ausgabe("  warte auf frischen SDR-Status (seit %.0f s, %s)" % (jetzt() - t0, warum))
+            letzter_hinweis = jetzt()
+        if jetzt() - t0 > WARTE_SDR_S:
+            if not fehler:
+                fehler = ["%s: nach %d s nicht vollstaendig (Dienst %s, Status %s, acarsDatalink-Zeile %s)" % (
+                    D_SDR, WARTE_SDR_S, props.get("ActiveState"),
+                    "nicht frisch" if not frisch else ("ok" if nach is not None else "leer"),
+                    "da" if akt else "fehlt")]
+            register_diagnose(kern, roh, neu_sn, zeilen, quelle, frisch, fehler)
             return False
         schlaf(3)
 
@@ -920,9 +1125,12 @@ def acars_beobachten(frist):
     return False
 
 
-def anwenden(root, pfad, warte, stab, nur_diag, dry, kein, trotzdem, live):
+def anwenden(root, pfad, warte, stab, nur_diag, dry, kein, trotzdem, live, nur_p2=False):
     t_start = jetzt()
     # Phase 1
+    if nur_p2:
+        ausgabe("--phase2-only: Phase 1 kurz (Portpruefung 5 s, ohne langes Warten) - der Stick sollte schon stecken.")
+        warte, stab = 5, 5
     d, ob, ep = phase1(pfad, warte, stab)
     if nur_diag:
         ausgabe("--nur-diagnose: nur Phase 1, nichts geschrieben, nichts gestartet.")
@@ -960,7 +1168,8 @@ def anwenden(root, pfad, warte, stab, nur_diag, dry, kein, trotzdem, live):
         ausgabe("Vorher (sequentiell, Timeout 15 s je Seite):")
         for p in SEITEN + APIS:
             ausgabe("  Vorher %-24s %s" % (p, vor_s[p]))
-        st0 = sdr_status()
+        kern0, _, _, _ = sammeln_status(root, 0)
+        st0 = kern0 or status_kern(sdr_status())
         vor_dev = dev_zustand(st0)
         vor_pid = st0.get("pid")
         for r in sorted(k for k in vor_dev if k):
@@ -1030,7 +1239,7 @@ def anwenden(root, pfad, warte, stab, nur_diag, dry, kein, trotzdem, live):
                 return rueckbau("Neustart %s fehlgeschlagen" % D_SDR)
         else:
             ausgabe("Kein Neustart noetig (Zuordnung unveraendert); der Planer erkennt den Stick selbst (Pruefung alle 15 s).")
-        if not pruefe_dienste_nachher(vor_dev, t_restart - 1, t_restart if not gleich else t_restart - 300, mit_acarszeile=not gleich):
+        if not pruefe_dienste_nachher(vor_dev, t_restart - 1, t_restart if not gleich else t_restart - 300, mit_acarszeile=not gleich, root=root, neu_sn=neu):
             return rueckbau("Pruefung nach Neustart fehlgeschlagen") if not gleich else 1
         if ff_vorher:
             t0 = jetzt()
@@ -1150,6 +1359,8 @@ class _Welt:
         self.dumpvdl2 = False
         self.journal_sdr = ["acarsDatalink aktiv: Stick 2 ACARS/VDL2 in RDS-Luecken, nur lokal"]
         self.lage = "gelb"
+        self.verzogert_s = None
+        self.restart_t = None
 
     def uhr(self):
         return self.t
@@ -1190,6 +1401,7 @@ class _Welt:
             if cmd[-1] == D_SDR and "restart" in cmd:
                 self.restarts += 1
                 self.sdr_neu = True
+                self.restart_t = self.t
                 self.dumpvdl2 = True
                 return 0, ""
         return 1, ""
@@ -1198,7 +1410,16 @@ class _Welt:
         if pfad == STATUS_API:
             return "200", b'{"loading": false}'
         if pfad == "/api/sdr/status":
-            return "200", json.dumps(self.sdr_status()).encode()
+            innen = self.sdr_status()
+            api = json.loads(json.dumps(innen))
+            for e in api.get("devs") or []:
+                if isinstance(e, dict) and "serial" in e:
+                    e["serial"] = e.get("name") or "Stick"
+            if isinstance(api.get("s3"), dict) and "sn" in api["s3"]:
+                api["s3"]["sn"] = "Stick 2"
+            huelle = {"ok": True, "module": True, "status": api, "age_s": (1 if self._ready() else 999),
+                      "service": "laeuft" if self._ready() else "veraltet", "now": int(self.t), "mode": {"mode": "auto"}}
+            return "200", json.dumps(huelle).encode()
         if pfad == "/api/lage_grund":
             return "200", json.dumps({"lage": self.lage, "jetzt": {"text": self.lage}}).encode()
         if pfad in HINWEIS_APIS:
@@ -1207,19 +1428,31 @@ class _Welt:
             return "500", b""
         return "200", b"{}"
 
+    def _ready(self):
+        if not self.sdr_neu:
+            return False
+        if self.verzogert_s is None:
+            return True
+        return self.restart_t is not None and self.t >= self.restart_t + self.verzogert_s
+
     def sdr_status(self):
         cfg = json.load(open(os.path.join(self.basis, CONFIG)))
         g_ = sysfs_geraet(PORT_SOLL, self.sysfs)
         neu_ok = bool(g_) and any(str(e.get("serial")) == str(g_.get("serial")) and e.get("role") == "hobby" for e in cfg["devs"])
+        ready = self._ready()
+        hobby_ok = bool(neu_ok and ready and self.status_modus != "stick2_fehlt")
+        t_stat = int(self.t) if (ready or self.verzogert_s is None) else int((self.restart_t or self.t) - 30)
         devs = [
             {"name": "Airspy R2", "role": "11D", "state": "aktiv", "present": True, "serial": FAKE_SN["airspy"]},
             {"name": "Stick 1", "role": "5C", "state": "aktiv" if not (self.status_modus == "stick1_weg" and self.sdr_neu) else "nicht angeschlossen",
              "present": not (self.status_modus == "stick1_weg" and self.sdr_neu), "serial": FAKE_SN["stick1"]},
-            {"name": "Stick 2", "role": "hobby", "state": "aktiv" if (neu_ok and self.sdr_neu and self.status_modus != "stick2_fehlt") else "nicht angeschlossen",
-             "present": bool(neu_ok and self.sdr_neu and self.status_modus != "stick2_fehlt"), "serial": cfg["devs"][2]["serial"]},
+            {"name": "Stick 2", "role": "hobby", "state": "aktiv" if hobby_ok else "nicht angeschlossen",
+             "present": hobby_ok, "serial": cfg["devs"][2]["serial"], "active": "vdl2" if hobby_ok else ""},
             {"name": "Stick 3", "role": "hobby2", "state": "aktiv", "present": True, "serial": FAKE_SN["stick3"]},
         ]
-        return {"t": int(self.t), "pid": 4000 + self.restarts, "devs": devs, "s3": {"active": "vdl2" if self.dumpvdl2 else "rds"}}
+        return {"t": t_stat, "pid": 4000 + self.restarts, "devs": devs,
+                "s3": {"active": "vdl2" if (self.dumpvdl2 and ready) else "rds", "pin_err": None if hobby_ok else "wartet",
+                       "sn": cfg["devs"][2]["serial"]}}
 
 
 def _iso(ep):
@@ -1400,6 +1633,17 @@ def selftest(root=BASIS):
         _ck(stat.S_IMODE(os.stat(os.path.join(b, CONFIG)).st_mode) == 0o600 and open(os.path.join(b, CONFIG)).read() == neu_t and not os.path.exists(os.path.join(b, CONFIG) + ".%s-tmp" % KENNUNG), "atomar, Modus 600")
         schreibe(os.path.join(b, CONFIG), raw)
 
+        print("selftest: API-Huelle und frischer Status (Struktur wie /api/sdr/status) ...", flush=True)
+        huelle = {"ok": True, "now": 1796000100, "age_s": 2, "service": "laeuft",
+                  "status": {"t": 1796000090, "devs": [{"name": "Stick 2", "role": "hobby", "state": "aktiv", "present": True}]}}
+        _ck(status_kern(huelle).get("t") == 1796000090 and "hobby" in dev_zustand(huelle), "Huelle wird zu status.devs entpackt")
+        _ck(status_fresh(huelle, 1796000080) and not status_fresh(huelle, 1796000095), "Frisch nur bei Zeitstempel nach Neustart")
+        _ck(not status_fresh({"now": 1796000100, "ok": True}, 1796000000), "API-now allein gilt nicht als frisch")
+        _ck(dev_zustand({"devs": []})[""] == [] and ROLLE_STICK2 not in dev_zustand({"ok": True, "now": 1}), "ohne devs kein Hobby im Register")
+        GEHEIM.clear(); _ck(journal_maske("sdrAir: Stick 2 SN 61234567 Hobby gestartet") == "sdrAir: Stick 2 SN *** Hobby gestartet", "Journal maskiert Ziffernfolgen >= 6")
+        flach = {"t": 50, "devs": [{"name": "Stick 2", "role": "hobby", "state": "aktiv", "present": True, "serial": FAKE_SN["neu"]}]}
+        _ck(sn_im_stand(flach, FAKE_SN["neu"]) and not sn_im_stand(flach, FAKE_SN["stick1"]), "SN-Suche im flachen Stand")
+
         print("selftest: Gesamtablauf mit Attrappen (Erfolg, Rollback bei Stick-2-Fehler, Stick 1 weg, Seite 500, Dry-Run, nur-diagnose, Phase 2 nur wenn sauber) ...", flush=True)
 
         def welt(**opt):
@@ -1425,12 +1669,32 @@ def selftest(root=BASIS):
         for s in set(FAKE_SN.values()):
             _ck(s not in out, "SN %s nicht in der Ausgabe" % s[:3])
         _ck("neu, eindeutig" in out and "NEUER STICK SAUBER ERKANNT" in out and "ok, neu gestartet" in out and "Decoder dumpvdl2 laeuft" in out and "Lage: unveraendert" in out, ("Ausgabetexte", out[-800:]))
+        _ck("Vorher Geraet Rolle hobby" in out, "Vorher-Register aus der API-Huelle gelesen")
+
+        print("selftest: verzoegerte Registrierung 40 s (Struktur wie echt, Status erst spaet frisch) ...", flush=True)
+        w, bd = welt(verzogert_s=40)
+        t_vor = w.t
+        rc, out = _lauf_still(anwenden, bd, PORT_SOLL, 120, 15, False, False, False, False, True)
+        cfg = json.load(open(os.path.join(bd, CONFIG)))
+        _ck(rc == 0 and cfg["devs"][2]["serial"] == FAKE_SN["neu"] and w.restarts == 1, ("verzoegert 40 s Erfolg", rc, out[-600:]))
+        _ck("warte auf frischen SDR-Status" in out, "Wartezeile bei verzoegerter Registrierung")
+        _ck("Stick 2 (Rolle hobby) aktiv" in out, "erst nach Registrierung ok")
+        _ck(w.t - t_vor >= 40, ("mindestens 40 s gewartet", w.t - t_vor))
+        for snv in set(FAKE_SN.values()):
+            _ck(snv not in out, "SN nicht in verzoegert-Ausgabe")
+
+        print("selftest: --phase2-only (Portpruefung 5 s) ...", flush=True)
+        w, bd = welt()
+        rc, out = _lauf_still(anwenden, bd, PORT_SOLL, 5, 5, False, False, False, False, True, True)
+        _ck(rc == 0 and "phase2-only" in out and "Phase 1 kurz" in out and w.restarts == 1, ("phase2-only Erfolg", rc, out[-400:]))
         for opt, teil in ((dict(status_modus="stick2_fehlt"), "Rollback"), (dict(status_modus="stick1_weg"), "Rollback"), (dict(status_modus="seite500"), "Rollback")):
             w, bd = welt(**opt)
             rc, out = _lauf_still(anwenden, bd, PORT_SOLL, 120, 15, False, False, False, False, True)
             cfg = json.load(open(os.path.join(bd, CONFIG)))
             _ck(rc == 1 and cfg["devs"][2]["serial"] == FAKE_SN["stick2_alt"] and teil in out and w.restarts == 2, ("Rollback %s" % list(opt.values())[0], rc, out[-500:], w.restarts))
             _ck(open(os.path.join(bd, CONFIG)).read() == _bau_basis(os.path.join(tmp, "ref")), "Rollback stellt Datei byte-gleich her")
+            if opt.get("status_modus") == "stick2_fehlt":
+                _ck("Diagnose Register" in out and "Rolle hobby" in out and "warte auf frischen SDR-Status" in out, "Diagnose bei Fehlschlag")
             for s in set(FAKE_SN.values()):
                 _ck(s not in out, "SN %s nicht in Rollback-Ausgabe" % s[:3])
         w, bd = welt()
@@ -1539,6 +1803,7 @@ def main(argv=None):
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--kein-neustart", action="store_true")
     ap.add_argument("--trotzdem", action="store_true")
+    ap.add_argument("--phase2-only", action="store_true")
     ap.add_argument("--warte", type=int, default=WARTE_GERAET_S)
     ap.add_argument("--port", default=PORT_SOLL)
     ap.add_argument("--basis", default=BASIS)
@@ -1554,7 +1819,9 @@ def main(argv=None):
         live = os.path.abspath(a.basis) == BASIS
         if live and hasattr(os, "geteuid") and os.geteuid() != 0:
             raise Stop("STOP bitte mit sudo starten (Kernel-Journal lesen, sdr_config.json schreiben, prepper-sdr neu starten): sudo python3 apply-stick2neu.py ...")
-        return anwenden(a.basis, a.port, max(10, a.warte), STAB_S, a.nur_diagnose, a.dry_run, a.kein_neustart, a.trotzdem, live)
+        warte = 5 if a.phase2_only else max(10, a.warte)
+        stab = 5 if a.phase2_only else STAB_S
+        return anwenden(a.basis, a.port, warte, stab, a.nur_diagnose, a.dry_run, a.kein_neustart, a.trotzdem, live, nur_p2=a.phase2_only)
     except Stop as exc:
         print(maske(str(exc)))
         return 2
