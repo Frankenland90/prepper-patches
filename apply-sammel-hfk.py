@@ -725,6 +725,17 @@ def _py(cwd, args, timeout=300):
 
 _T_PS = r"""
 import json, os, tempfile, time
+if hasattr(os, "geteuid") and os.geteuid() == 0:
+    # sammelHfk: unter sudo (root) darf root auch 0444-Dateien schreiben -> selftest_stabil() wie als Nicht-root bewerten
+    _hfk_acc = os.access
+    def _hfk_access(pfad, modus, *a, **kw):
+        if (modus & os.W_OK) and not kw.get("effective_ids"):
+            try:
+                return bool(os.stat(pfad).st_mode & 0o222)
+            except OSError:
+                return False
+        return _hfk_acc(pfad, modus, *a, **kw)
+    os.access = _hfk_access
 import prepper_sdr as m
 print(m.selftest_stabil())
 base = tempfile.mkdtemp(prefix="hfk-ps-")
