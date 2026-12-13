@@ -1443,17 +1443,53 @@ def _ck(c, m):
         _R.fehler.append(m)
 
 
-def _db_stand(root):
-    """Datenbank-Dateien im Basisverzeichnis (Name -> Groesse, mtime, Besitzer). Der Selbsttest darf daran nichts aendern und keine -wal/-shm anlegen."""
-    out = {}
+def _ist_db(name):
+    return name.endswith((".db", ".db-wal", ".db-shm"))
+
+
+def _basis_stand(root):
+    """Momentaufnahme der Basis NUR fuer die Pruefung am Ende von --selftest.
+    Code: alle *.py/*.sh (Name -> sha256, Groesse, Besitzer, Rechte) muessen byte-gleich bleiben.
+    Eigene Spuren des Patches: <datei>.bak-flugfunk-warn-marker-*, *.flugfunk-warn-marker-tmp.
+    Datenbanken: nur Name + Besitzer (Inhalt/Zeit aendert der laufende Dienst selbst, das ist kein Fehler).
+    Sonstige Runtime-Dateien des Dienstes werden nicht verglichen."""
+    out = {"code": {}, "eigen": set(), "db": {}, "liste": set()}
     try:
-        for f in os.listdir(root):
-            if ".db" in f and ".bak" not in f:
-                st = os.stat(os.path.join(root, f))
-                out[f] = (st.st_size, st.st_mtime_ns, st.st_uid)
+        namen = os.listdir(root)
     except OSError:
-        pass
+        return out
+    for f in namen:
+        p = os.path.join(root, f)
+        out["liste"].add(f)
+        try:
+            if (f.endswith(".py") or f.endswith(".sh")) and os.path.isfile(p) and ".bak-" not in f:
+                out["code"][f] = stand(lesen(p)) + meta(p)
+            if (".bak-" + KENNUNG) in f or f.endswith(".%s-tmp" % KENNUNG):
+                out["eigen"].add(f)
+            if _ist_db(f):
+                out["db"][f] = os.stat(p).st_uid
+        except OSError:
+            pass
     return out
+
+
+def _basis_fehler(vor, nach):
+    """-> Liste Fehler (leer = Selbsttest hat an der Basis nichts veraendert; laufende Aenderungen des Dienstes zaehlen nicht)."""
+    f = []
+    for n in sorted(vor["code"]):
+        if n not in nach["code"]:
+            f.append("Code-Datei %s fehlt nach dem Selbsttest" % n)
+        elif nach["code"][n] != vor["code"][n]:
+            f.append("Code-Datei %s in der Basis veraendert (SHA256/Besitzer/Rechte)" % n)
+    for n in sorted(set(nach["code"]) - set(vor["code"])):
+        f.append("neue Code-Datei %s in der Basis" % n)
+    neu_eigen = sorted(nach["eigen"] - vor["eigen"])
+    if neu_eigen:
+        f.append("Selbsttest hat eigene Dateien hinterlassen: %s" % ", ".join(neu_eigen[:5]))
+    for n in sorted(nach["db"]):
+        if nach["db"][n] == 0 and vor["db"].get(n) != 0:
+            f.append("root-eigene Datenbank-Datei %s in der Basis %s" % (n, "entstanden" if n not in vor["db"] else "jetzt root-eigen"))
+    return f
 
 
 def _modultests(tmp, q, root):
@@ -1583,8 +1619,7 @@ def selftest(root=BASIS):
     t_start = time.time()
     tmp = tempfile.mkdtemp(prefix="apply-ffw-")
     uid = os.geteuid() if hasattr(os, "geteuid") else -1
-    db0 = _db_stand(root)
-    liste0 = sorted(os.listdir(root)) if os.path.isdir(root) else []
+    basis0 = _basis_stand(root)
     try:
         q = {n: start_kopien(os.path.join(root, n), n) for n in DATEIEN}
         for n in DATEIEN:
@@ -1706,9 +1741,17 @@ def selftest(root=BASIS):
                 _ck(True, "")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
-    _ck(_db_stand(root) == db0, "Datenbank-Dateien in %s veraendert" % root)
-    _ck(sorted(os.listdir(root)) == liste0, "Basisverzeichnis veraendert (neue/fehlende Dateien)")
-    ausgabe("  Basis unveraendert (keine Datenbank-Aenderung, keine -wal/-shm, keine neuen Dateien): %s" % ("ja" if _db_stand(root) == db0 and sorted(os.listdir(root)) == liste0 else "NEIN"))
+    basis_f = _basis_fehler(basis0, _basis_stand(root))
+    _ck(not basis_f, "Basis: %s" % "; ".join(basis_f[:4]))
+    ausgabe("  Basis unveraendert (Code-Dateien byte-gleich, Besitzer/Rechte gleich, keine eigenen Backups/Temp-Dateien, keine neuen root-eigenen Datenbank-Dateien; laufende Dienst-Aenderungen an *.db/-wal/-shm ignoriert): %s"
+            % ("ja" if not basis_f else "NEIN - " + "; ".join(basis_f[:4])))
+    # Vergleich selbst pruefen: Dienst-Aenderungen erlaubt, echte Spuren erkannt
+    b0 = {"code": {"flugfunk.py": (("a", 1), (1000, 1000, 0o644))}, "eigen": set(), "db": {"lagezentrum.db-wal": 1000}, "liste": set()}
+    b_dienst = {"code": dict(b0["code"]), "eigen": set(), "db": {"lagezentrum.db-wal": 1000, "lagezentrum.db-shm": 1000, "lagezentrum.db": 1000}, "liste": {"x.json"}}
+    _ck(_basis_fehler(b0, b_dienst) == [], "Dienst-Aenderungen an *.db/-wal/-shm duerfen keinen Fehler geben")
+    _ck(any("root-eigene" in x for x in _basis_fehler(b0, dict(b_dienst, db={"lagezentrum.db-wal": 0}))), "root-eigene -wal muss erkannt werden")
+    _ck(any("Code-Datei" in x for x in _basis_fehler(b0, dict(b_dienst, code={"flugfunk.py": (("b", 1), (1000, 1000, 0o644))}))), "veraenderte .py muss erkannt werden")
+    _ck(any("eigene Dateien" in x for x in _basis_fehler(b0, dict(b_dienst, eigen={MOD + ".bak-" + KENNUNG + "-x"}))), "eigenes Backup muss erkannt werden")
     for f in _R.fehler:
         print("  FEHLER: " + f[:1200])
     print("selftest: %d Pruefungen, %d Fehler (%.1f s)" % (_R.n, len(_R.fehler), time.time() - t_start), flush=True)
