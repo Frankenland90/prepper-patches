@@ -25,6 +25,7 @@ import tempfile
 import subprocess
 import py_compile
 import urllib.request
+import urllib.error
 
 MARKER = "zi-alertfix-1"
 DEFAULT_DIR = "/home/fmg/prepper-dashboard"
@@ -359,10 +360,24 @@ def sudo_prefix():
     return [] if os.geteuid() == 0 else ["sudo", "-n"]
 
 
-def http_code(pfad):
+def dash_port(ordner):
+    """Wie fullcheck.sh: nur die Zeile PORT=<Zahl> aus config.py, sonst 5000 (8080 ist Kiwix, 8000 ist nicht das Dashboard)."""
     try:
-        req = urllib.request.Request("http://127.0.0.1:8000" + pfad, headers={"User-Agent": "zi-alertfix"})
-        with urllib.request.urlopen(req, timeout=15) as r:
+        import re
+        with open(os.path.join(ordner, "config.py"), encoding="utf-8", errors="replace") as f:
+            for z in f:
+                m = re.match(r"^\s*PORT\s*=\s*([0-9]+)", z)
+                if m:
+                    return int(m.group(1))
+    except Exception:
+        pass
+    return 5000
+
+
+def http_code(pfad, port=5000, timeout=15):
+    try:
+        req = urllib.request.Request("http://127.0.0.1:%d%s" % (port, pfad), headers={"User-Agent": "zi-alertfix"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
             return r.status
     except urllib.error.HTTPError as e:
         return e.code
@@ -370,19 +385,25 @@ def http_code(pfad):
         return 0
 
 
-def dienst_neu(seit):
+BOOT_MAX = 120
+
+
+def dienst_neu(seit, ordner=DEFAULT_DIR):
+    port = dash_port(ordner)
+    t0 = time.time()
     try:
         r = subprocess.run(sudo_prefix() + ["systemctl", "restart", DIENST], capture_output=True, text=True, timeout=90)
         if r.returncode != 0:
             return False, "Neustart: " + (r.stderr or "").strip()[-200:]
     except Exception as e:
         return False, "Neustart: %s" % e
-    codes = {}
-    for _ in range(60):
+    boot = None
+    while time.time() - t0 < BOOT_MAX:
         time.sleep(3)
-        codes = {p: http_code(p) for p in ENDPUNKTE}
-        if all(c == 200 for c in codes.values()):
+        if http_code("/", port, 10) == 200:
+            boot = time.time() - t0
             break
+    codes = {p: http_code(p, port, 30) for p in ENDPUNKTE}
     tb = -1
     try:
         r = subprocess.run(sudo_prefix() + ["journalctl", "-u", DIENST, "--since", seit, "--no-pager", "-o", "cat"],
@@ -390,8 +411,10 @@ def dienst_neu(seit):
         tb = (r.stdout or "").count("Traceback")
     except Exception:
         pass
-    gut = all(c == 200 for c in codes.values()) and tb == 0
-    return gut, "HTTP %s, Tracebacks %s" % (" ".join("%s=%s" % kv for kv in codes.items()), tb)
+    gut = boot is not None and all(c == 200 for c in codes.values()) and tb == 0
+    return gut, "Port %d, Boot %s, HTTP %s, Tracebacks %s" % (
+        port, ("%.0f s" % boot) if boot is not None else ("> %d s" % BOOT_MAX),
+        " ".join("%s=%s" % kv for kv in codes.items()), tb)
 
 
 def apply(ordner):
@@ -456,12 +479,12 @@ def apply(ordner):
         except Exception as e2:
             print("RUECKSICHERUNG FEHLGESCHLAGEN: %s (Sicherung: %s)" % (e2, bak))
         return 1
-    gut, info = dienst_neu(seit)
+    gut, info = dienst_neu(seit, ordner)
     if not gut:
         print("FEHLER nach Neustart (%s) - stelle zurueck" % info)
         try:
             atomar_schreiben(pfad, alt, st0)
-            g2, i2 = dienst_neu(time.strftime("%Y-%m-%d %H:%M:%S"))
+            g2, i2 = dienst_neu(time.strftime("%Y-%m-%d %H:%M:%S"), ordner)
             print("Zurueckgestellt: %s" % i2)
         except Exception as e2:
             print("RUECKSICHERUNG FEHLGESCHLAGEN: %s (Sicherung: %s)" % (e2, bak))
