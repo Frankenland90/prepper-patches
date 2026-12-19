@@ -896,7 +896,20 @@ def _write_atomic(path: str, content: str, mode: int = None, uid: int = None, gi
     os.replace(tmp, path)
 
 
-def _backup_files(app_dir: str, rel_names: list) -> dict:
+def _find_fullcheck(app_dir: str) -> str:
+    """Sucht fullcheck.sh am Standardort (/home/fmg/fullcheck.sh), im Elternverzeichnis oder in app_dir."""
+    cands = [
+        os.path.join(os.path.dirname(os.path.abspath(app_dir)), "fullcheck.sh"),
+        "/home/fmg/fullcheck.sh",
+        os.path.join(app_dir, "fullcheck.sh"),
+    ]
+    for p in cands:
+        if os.path.isfile(p):
+            return p
+    return ""
+
+
+def _backup_files(app_dir: str, rel_names: list, extra_paths: list = None) -> dict:
     ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
     bdir = os.path.join(BACKUP_DIR, f"{ts}-{MARKER}")
     os.makedirs(bdir, exist_ok=True)
@@ -909,6 +922,11 @@ def _backup_files(app_dir: str, rel_names: list) -> dict:
             manifest["files"][full] = dst
         else:
             manifest["files"][full] = None
+    for full in (extra_paths or []):
+        if full and os.path.exists(full):
+            dst = os.path.join(bdir, "ext_" + os.path.basename(full))
+            shutil.copy2(full, dst)
+            manifest["files"][full] = dst
     return manifest
 
 
@@ -1034,14 +1052,17 @@ def apply_live(app_dir: str) -> int:
         "alfa_scanner.py",
         "pushover_push.py",
         "dashboard.py",
-        "fullcheck.sh",
     ]
-    for req_file in ("pushover_push.py", "dashboard.py", "fullcheck.sh"):
+    for req_file in ("pushover_push.py", "dashboard.py"):
         if not os.path.isfile(os.path.join(app_dir, req_file)):
             print(f"FEHLER {MARKER}: {req_file} fehlt in {app_dir}", file=sys.stderr)
             return 1
+    p_fc = _find_fullcheck(app_dir)
+    if not p_fc:
+        print(f"FEHLER {MARKER}: fullcheck.sh weder in /home/fmg noch in {app_dir} gefunden", file=sys.stderr)
+        return 1
 
-    manifest = _backup_files(app_dir, targets)
+    manifest = _backup_files(app_dir, targets, extra_paths=[p_fc])
     since_ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     uid, gid = _fmg_ids()
 
@@ -1054,7 +1075,6 @@ def apply_live(app_dir: str) -> int:
         # 2. Bestehende Dateien idempotent patchen
         p_push = os.path.join(app_dir, "pushover_push.py")
         p_dash = os.path.join(app_dir, "dashboard.py")
-        p_fc = os.path.join(app_dir, "fullcheck.sh")
 
         with open(p_push, "r", encoding="utf-8") as fh:
             new_push = patch_pushover_push(fh.read())
