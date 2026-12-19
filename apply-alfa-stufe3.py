@@ -354,9 +354,13 @@ def patch_zusatzinfo_py(text: str) -> str:
 
 
 def patch_dashboard_py(text: str) -> str:
-    """Haengt den alfaDrohnenUi-Block (alfa-stufe3) idempotent an dashboard.py an."""
+    """Fuegt den alfaDrohnenUi-Block (alfa-stufe3) idempotent VOR if __name__ == '__main__' in dashboard.py ein."""
     if "# ===== alfaDrohnenUi (alfa-stufe3)" in text:
         return text
+    anchor = '\nif __name__ == "__main__":'
+    idx = text.rfind(anchor)
+    if idx != -1:
+        return text[:idx + 1] + DASHBOARD_ALFA_S3_BLOCK.lstrip("\n") + text[idx + 1:]
     if not text.endswith("\n"):
         text += "\n"
     return text + DASHBOARD_ALFA_S3_BLOCK
