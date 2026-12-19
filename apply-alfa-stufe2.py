@@ -959,7 +959,7 @@ def _http_get_status(url: str, timeout: float = 25.0) -> tuple:
     try:
         req = urllib.request.Request(url, method="GET")
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            body = resp.read(65536)
+            body = resp.read(2 * 1024 * 1024)
             return int(resp.status), body
     except urllib.error.HTTPError as exc:
         return int(exc.code), b""
