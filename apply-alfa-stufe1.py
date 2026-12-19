@@ -60,6 +60,7 @@ STATUS_PATH = "/run/prepper-alfa/status.json"
 UDEV_PATH = "/etc/udev/rules.d/80-alfa-mon.rules"
 NM_PATH = "/etc/NetworkManager/conf.d/99-alfa-mon-unmanaged.conf"
 SERVICE_PATH = "/etc/systemd/system/prepper-alfa.service"
+RFKILL_HELPER_PATH = "/usr/local/sbin/alfa-rfkill-unblock"
 
 BIN_SEARCH_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
@@ -78,7 +79,79 @@ unmanaged-devices=interface-name:{IFACE_NAME};mac:{ALFA_MAC}
 """
 
 
-def build_service_unit(app_dir: str) -> str:
+# =============================================================================
+# 1b. Root-Helfer: RF-kill-Freigabe NUR fuer alfa_mon + iw reg set DE
+#     (root-owned unter /usr/local/sbin, damit fmg ihn nicht veraendern kann)
+# =============================================================================
+RFKILL_HELPER_SRC = r'''#!/usr/bin/python3
+# -*- coding: utf-8 -*-
+"""alfa-rfkill-unblock (alfa-stufe1): hebt RF-kill ausschliesslich fuer alfa_mon auf.
+Niemals globale Freigabe aller WLAN-Geraete - wlan0 bleibt unberuehrt."""
+import glob
+import os
+import shutil
+import subprocess
+import sys
+
+BIN_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+
+def _default_run(args):
+    try:
+        p = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=5, check=False)
+        return p.returncode
+    except Exception:
+        return -1
+
+
+def _write(path, val):
+    try:
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(val)
+        return True
+    except Exception:
+        return False
+
+
+def unblock(iface="alfa_mon", sysroot="/sys", run=_default_run, rfkill_bin=None, iw_bin=None):
+    """Gibt Liste der freigegebenen rfkill-Indizes zurueck. Wirft nie."""
+    done = []
+    if iface in ("wlan0", "eth0", "lo") or "/" in iface or not iface:
+        return done
+    rfkill_bin = rfkill_bin or shutil.which("rfkill", path=BIN_PATH) or "/usr/sbin/rfkill"
+    iw_bin = iw_bin or shutil.which("iw", path=BIN_PATH) or "iw"
+    base = os.path.join(sysroot, "class", "net", iface, "phy80211")
+    for rdir in sorted(glob.glob(os.path.join(base, "rfkill*"))):
+        idx = None
+        try:
+            with open(os.path.join(rdir, "index"), "r", encoding="utf-8") as fh:
+                idx = fh.read().strip()
+        except Exception:
+            idx = None
+        if idx and idx.isdigit():
+            run([rfkill_bin, "unblock", idx])
+            done.append(int(idx))
+        if os.path.exists(os.path.join(rdir, "soft")):
+            _write(os.path.join(rdir, "soft"), "0")
+        if os.path.exists(os.path.join(rdir, "state")):
+            _write(os.path.join(rdir, "state"), "1")
+    run([iw_bin, "reg", "set", "DE"])
+    return done
+
+
+if __name__ == "__main__":
+    name = sys.argv[1] if len(sys.argv) > 1 else "alfa_mon"
+    try:
+        res = unblock(name)
+        print("alfa-rfkill-unblock: %s idx=%s reg=DE" % (name, res))
+    except Exception as exc:
+        print("alfa-rfkill-unblock: Fehler ignoriert: %s" % exc)
+    sys.exit(0)
+'''
+
+
+def build_service_unit(app_dir: str, helper_path: str = RFKILL_HELPER_PATH) -> str:
+    RFKILL_HELPER_PATH = helper_path  # noqa: N806
     return f"""# Managed by apply-alfa-stufe1.py ({MARKER})
 [Unit]
 Description=Prepper ALFA AWUS036ACM Passive Monitor Scanner ({MARKER})
@@ -94,6 +167,7 @@ RuntimeDirectory=prepper-alfa
 RuntimeDirectoryMode=0755
 Environment=PATH={BIN_SEARCH_PATH}
 Environment=PYTHONUNBUFFERED=1
+ExecStartPre=+/usr/bin/python3 {RFKILL_HELPER_PATH} alfa_mon
 ExecStart=/usr/bin/python3 {app_dir}/alfa_scanner.py
 Restart=on-failure
 RestartSec=5
@@ -1021,7 +1095,7 @@ def _disable_usb_autosuspend(vid: str, pid: str) -> bool:
     return changed
 
 
-def write_all_files(app_dir: str, udev_path: str, nm_path: str, service_path: str) -> list:
+def write_all_files(app_dir: str, udev_path: str, nm_path: str, service_path: str, helper_path: str = RFKILL_HELPER_PATH) -> list:
     """Schreibt alle 4 Dateien atomar und gibt die geaenderten Dateinamen zurueck."""
     scanner_path = os.path.join(app_dir, "alfa_scanner.py")
     uid, gid = _get_fmg_ids()
@@ -1036,9 +1110,15 @@ def write_all_files(app_dir: str, udev_path: str, nm_path: str, service_path: st
         uid=uid if use_fmg else -1,
         gid=gid if use_fmg else -1,
     )
-    _write_atomic(service_path, build_service_unit(app_dir), mode=0o644)
+    _write_atomic(helper_path, RFKILL_HELPER_SRC, mode=0o755)
+    _write_atomic(service_path, build_service_unit(app_dir, helper_path), mode=0o644)
     py_compile.compile(scanner_path, doraise=True)
-    return [udev_path, nm_path, scanner_path, service_path]
+    py_compile.compile(helper_path, cfile=os.path.join(os.path.dirname(scanner_path), ".alfa-helper-check.pyc"), doraise=True)
+    try:
+        os.remove(os.path.join(os.path.dirname(scanner_path), ".alfa-helper-check.pyc"))
+    except OSError:
+        pass
+    return [udev_path, nm_path, scanner_path, service_path, helper_path]
 
 
 def apply_live(app_dir: str) -> int:
@@ -1061,7 +1141,7 @@ def apply_live(app_dir: str) -> int:
             return 1
 
     scanner_path = os.path.join(app_dir, "alfa_scanner.py")
-    targets = [UDEV_PATH, NM_PATH, scanner_path, SERVICE_PATH]
+    targets = [UDEV_PATH, NM_PATH, scanner_path, SERVICE_PATH, RFKILL_HELPER_PATH]
     manifest = backup_files(targets, BACKUP_DIR)
 
     def _do_rollback(reason: str) -> int:
@@ -1116,6 +1196,9 @@ def apply_live(app_dir: str) -> int:
             rc_r, _, err_r = _run([ip_bin, "link", "set", "dev", cur_iface, "name", IFACE_NAME])
             if rc_r != 0:
                 return _do_rollback(f"ip link rename {cur_iface}->{IFACE_NAME}: {err_r.strip()}")
+
+        # 4b. RF-kill-Freigabe NUR fuer alfa_mon + iw reg set DE
+        _run([sys.executable, RFKILL_HELPER_PATH, IFACE_NAME])
 
         # 5. Systemd-Dienst aktivieren & neu starten
         since_ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -1269,9 +1352,10 @@ def run_selftest() -> int:
         with open(etc_udev, "w", encoding="utf-8") as fh:
             fh.write("# old udev rule\n")
 
-        manifest = backup_files([etc_udev, etc_nm, os.path.join(app_dir, "alfa_scanner.py"), etc_svc], backup_root)
-        written = write_all_files(app_dir, etc_udev, etc_nm, etc_svc)
-        _ok(len(written) == 4, "4 Dateien geschrieben")
+        manifest = backup_files([etc_udev, etc_nm, os.path.join(app_dir, "alfa_scanner.py"), etc_svc, os.path.join(tmpdir, "usr", "local", "sbin", "alfa-rfkill-unblock")], backup_root)
+        helper_file = os.path.join(tmpdir, "usr", "local", "sbin", "alfa-rfkill-unblock")
+        written = write_all_files(app_dir, etc_udev, etc_nm, etc_svc, helper_file)
+        _ok(len(written) == 5, "5 Dateien geschrieben")
 
         # 1. Konfig-Inhalte & Idempotenz pruefen
         def _rtxt(p: str) -> str:
@@ -1293,10 +1377,40 @@ def run_selftest() -> int:
         _ok("MemoryMax=40M" in svc_txt and "CPUQuota=10%" in svc_txt and "Nice=15" in svc_txt, "systemd Ressourcen-Limits")
         _ok("RuntimeDirectory=prepper-alfa" in svc_txt and "ProtectSystem=strict" in svc_txt, "systemd Hardening")
         _ok(f"ReadWritePaths={app_dir} /run/prepper-alfa" in svc_txt, "systemd ReadWritePaths")
+        _ok(f"ExecStartPre=+/usr/bin/python3 {helper_file} alfa_mon" in svc_txt, "systemd ExecStartPre=+ RF-kill-Helfer")
+        _ok(svc_txt.index("ExecStartPre=+") < svc_txt.index("ExecStart=/usr/bin/python3"), "ExecStartPre vor ExecStart")
+        for bad_dir in ("PrivateDevices=", "DevicePolicy=", "DeviceAllow=", "rfkill unblock wifi", "rfkill unblock all"):
+            _ok(bad_dir not in svc_txt, f"Unit ohne {bad_dir} (kein /dev/rfkill-Block)")
+        _ok("unblock wifi" not in RFKILL_HELPER_SRC and "unblock all" not in RFKILL_HELPER_SRC, "Helfer ohne globales Unblock")
+        _ok(oct(os.stat(helper_file).st_mode & 0o777) == "0o755", "Helfer 0755")
+
+        # RF-kill-Freigabe nur fuer alfa_mon (Fake-sysfs mit alfa_mon + wlan0)
+        hspec = importlib.util.spec_from_loader("alfa_rfkill_test", loader=None)
+        hmod = importlib.util.module_from_spec(hspec)
+        exec(compile(RFKILL_HELPER_SRC, helper_file, "exec"), hmod.__dict__)
+        fsys = os.path.join(tmpdir, "fakesys")
+        for ifn, idx in (("alfa_mon", "3"), ("wlan0", "0")):
+            rd = os.path.join(fsys, "class", "net", ifn, "phy80211", f"rfkill{idx}")
+            os.makedirs(rd, exist_ok=True)
+            for fn, val in (("index", idx), ("soft", "1"), ("state", "0")):
+                with open(os.path.join(rd, fn), "w", encoding="utf-8") as fh:
+                    fh.write(val)
+        calls = []
+        res_idx = hmod.unblock("alfa_mon", sysroot=fsys, run=lambda a: calls.append(list(a)) or 0, rfkill_bin="RFK", iw_bin="IW")
+        _ok(res_idx == [3], f"rfkill-Index nur alfa_mon: {res_idx}")
+        _ok(["RFK", "unblock", "3"] in calls and ["IW", "reg", "set", "DE"] in calls, "rfkill unblock 3 + iw reg set DE")
+        _ok(not any(c[0] == "RFK" and c[-1] in ("0", "wifi", "all", "wlan") for c in calls), "wlan0-Index 0 / global nie angefasst")
+        a_rd = os.path.join(fsys, "class", "net", "alfa_mon", "phy80211", "rfkill3")
+        w_rd = os.path.join(fsys, "class", "net", "wlan0", "phy80211", "rfkill0")
+        _ok(_rtxt(os.path.join(a_rd, "soft")) == "0" and _rtxt(os.path.join(a_rd, "state")) == "1", "alfa_mon soft=0/state=1")
+        _ok(_rtxt(os.path.join(w_rd, "soft")) == "1" and _rtxt(os.path.join(w_rd, "state")) == "0", "wlan0 sysfs unveraendert")
+        calls.clear()
+        _ok(hmod.unblock("wlan0", sysroot=fsys, run=lambda a: calls.append(list(a)) or 0) == [] and calls == [], "Helfer verweigert wlan0")
+        _ok(hmod.unblock("ghost", sysroot=fsys, run=lambda a: 0, rfkill_bin="R", iw_bin="I") == [], "Fehlendes Interface fehlerfrei")
 
         # Idempotenz: zweiter Schreiblauf erzeugt identische Hashes
         h1 = [hashlib.sha256(_rbytes(p)).hexdigest() for p in written]
-        write_all_files(app_dir, etc_udev, etc_nm, etc_svc)
+        write_all_files(app_dir, etc_udev, etc_nm, etc_svc, helper_file)
         h2 = [hashlib.sha256(_rbytes(p)).hexdigest() for p in written]
         _ok(h1 == h2, "Idempotenz aller 4 generierten Dateien")
 
@@ -1417,7 +1531,7 @@ def run_selftest() -> int:
         # 7. Rollback-Test
         rollback_from_manifest(manifest)
         _ok(_rtxt(etc_udev) == "# old udev rule\n", "Rollback stellt bestehende Datei wieder her")
-        _ok(not os.path.exists(etc_nm) and not os.path.exists(etc_svc) and not os.path.exists(scanner_path), "Rollback entfernt neue Dateien")
+        _ok(not os.path.exists(etc_nm) and not os.path.exists(etc_svc) and not os.path.exists(scanner_path) and not os.path.exists(helper_file), "Rollback entfernt neue Dateien")
 
     print(f"SELFTEST OK ({MARKER}): {checks}/{checks} Pruefungen bestanden")
     return 0
