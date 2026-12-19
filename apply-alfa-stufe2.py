@@ -36,6 +36,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.request
 
 MARKER = "alfa-stufe2"
@@ -44,7 +45,7 @@ BACKUP_DIR = "/home/fmg/prepper-patch-backups"
 ALFA_SERVICE = "prepper-alfa.service"
 DASH_SERVICE = "prepper-dashboard.service"
 STATUS_PATH = "/run/prepper-alfa/status.json"
-HEALTH_ENDPOINTS = ("/", "/wetter", "/umwelt", "/funk", "/verkehr", "/pi", "/api/drohnen/live")
+HEALTH_ENDPOINTS = ("/", "/wetter", "/pi", "/energie", "/umwelt", "/adsb", "/funk", "/api/drohnen/live")
 
 # =============================================================================
 # 1. Eingebettete Nutzdateien (lesbar via repr(), kein base64/zlib)
@@ -960,6 +961,8 @@ def _http_get_status(url: str, timeout: float = 25.0) -> tuple:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             body = resp.read(65536)
             return int(resp.status), body
+    except urllib.error.HTTPError as exc:
+        return int(exc.code), b""
     except Exception as exc:
         return 0, str(exc).encode("utf-8", errors="ignore")
 
@@ -1033,7 +1036,7 @@ def _healthcheck(app_dir: str, since_ts: str) -> tuple:
     bpf = st_info.get("bpf_active", False)
     oui_ok = st_info.get("drohnen", {}).get("oui_db_loaded", False)
     return True, (
-        f"OK {MARKER}: port={port}, boot={boot_s}s, endpoints={len(HEALTH_ENDPOINTS)}/7(200), "
+        f"OK {MARKER}: port={port}, boot={boot_s}s, endpoints={len(HEALTH_ENDPOINTS)}/{len(HEALTH_ENDPOINTS)}(200), "
         f"alfa=active(bpf={bpf}, oui={oui_ok}, rss={rss}MB), tracebacks=0"
     )
 
