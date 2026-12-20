@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """apply-funk-jammer-sonden.py (Marker: funk-js-20261220)
 
-Patch fuer BND-Prepper (/home/fmg/prepper-dashboard), ohne sudo:
+Patch fuer BND-Prepper (/home/fmg/prepper-dashboard). Neustart mit sudo:
 
   1. /drohnen-Chronik: Jammer- und Stromausfall-Alarme als ein Zeitraum
      (Anfang, Ende, Dauer) plus ausgefallene Access Points.
@@ -301,7 +301,7 @@ ALFA_EVAL_NEW = r'''    def evaluate_blackout_jammer(
             "power": ep.get("power") or {},
         }
 
-    def _bj_publish(self, ep: dict, now_dt: datetime.datetime) -> None:
+    def _bj_publish(self, ep: dict, now_dt: datetime.datetime, persist: bool = False) -> None:
         summary = self._bj_episode_summary(ep)
         details = self._bj_details(ep)
         ev = {
@@ -325,21 +325,24 @@ ALFA_EVAL_NEW = r'''    def evaluate_blackout_jammer(
         if not replaced:
             new_ram.appendleft(ev)
         self._recent_events_ram = new_ram
-        self._bj_upsert_db(ev)
+        if persist and self._bj_upsert_db(ev):
+            ep["db_written"] = True
+            ep["last_db_mono"] = time.monotonic()
 
-    def _bj_upsert_db(self, ev: dict) -> None:
+    def _bj_upsert_db(self, ev: dict) -> bool:
         try:
             if not self.db_path:
-                return
+                return False
             con = sqlite3.connect(self.db_path, timeout=5.0)
             try:
                 con.execute("PRAGMA busy_timeout=5000")
                 row = None
                 eid = ev.get("episode_id")
                 if eid:
+                    like = '%"episode_id":"' + str(eid).replace("%", "") + '"%'
                     row = con.execute(
                         "SELECT id FROM alfa_events WHERE details_json LIKE ? ORDER BY id DESC LIMIT 1",
-                        ('%"episode_id":"%s"%' % str(eid).replace("%", ""),),
+                        (like,),
                     ).fetchone()
                 with con:
                     if row:
@@ -352,10 +355,11 @@ ALFA_EVAL_NEW = r'''    def evaluate_blackout_jammer(
                             "INSERT INTO alfa_events (ts_berlin, bucket, severity, event_type, summary, details_json) VALUES (?,?,?,?,?,?)",
                             (ev["ts_berlin"], ev["bucket"], ev["severity"], ev["event_type"], ev["summary"], ev["details_json"]),
                         )
+                return True
             finally:
                 con.close()
         except Exception:
-            pass
+            return False
 
     def _bj_touch_episode(
         self,
@@ -405,7 +409,9 @@ ALFA_EVAL_NEW = r'''    def evaluate_blackout_jammer(
                 continue
             seen.add(key)
             aps.append(_bj_ap_label(self, key))
-        self._bj_publish(ep, now_dt)
+        first = not ep.get("db_written")
+        due = first or (time.monotonic() - float(ep.get("last_db_mono") or 0.0)) >= 60.0
+        self._bj_publish(ep, now_dt, persist=due)
 
     def _bj_close_episode(self, now_dt: datetime.datetime) -> None:
         ep = getattr(self, "_bj_episode", None)
@@ -418,7 +424,7 @@ ALFA_EVAL_NEW = r'''    def evaluate_blackout_jammer(
             ep["dauer_s"] = max(0, int((now_dt - start_dt).total_seconds()))
         except Exception:
             pass
-        self._bj_publish(ep, now_dt)
+        self._bj_publish(ep, now_dt, persist=True)
         self._bj_episode = None
 
 '''
@@ -505,11 +511,68 @@ def patch_alfa(text):
     if merge_anchor not in text:
         raise RuntimeError("alfa_wlan.py: Merge-Anker fehlt")
     text = text.replace(merge_anchor, merge, 1)
-    # Export redigieren
-    old_exp = '                ev["details_json"],'
-    new_exp = '                export_details_redact(ev["details_json"], salt=stamp),'
+    # Gebuendelter Schreibvorgang: Klartext in die DB, vorhandene Episode aktualisieren statt doppelt einfuegen
+    old_flush = '''                for ev in events_batch:
+                    con.execute(
+                        """
+                        INSERT INTO alfa_events
+                            (ts_berlin, bucket, severity, event_type, summary, details_json)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            ev["ts_berlin"],
+                            ev["bucket"],
+                            ev["severity"],
+                            ev["event_type"],
+                            ev["summary"],
+                            ev["details_json"],
+                        ),
+                    )'''
+    new_flush = '''                for ev in events_batch:
+                    eid = None
+                    try:
+                        eid = (json.loads(ev.get("details_json") or "{}") or {}).get("episode_id")
+                    except Exception:
+                        eid = None
+                    row = None
+                    if eid:
+                        row = con.execute(
+                            "SELECT id FROM alfa_events WHERE details_json LIKE ? ORDER BY id DESC LIMIT 1",
+                            ('%"episode_id":"' + str(eid).replace("%", "") + '"%',),
+                        ).fetchone()
+                    if row:
+                        con.execute(
+                            "UPDATE alfa_events SET ts_berlin=?, bucket=?, severity=?, event_type=?, summary=?, details_json=? WHERE id=?",
+                            (ev["ts_berlin"], ev["bucket"], ev["severity"], ev["event_type"], ev["summary"], ev["details_json"], row[0]),
+                        )
+                    else:
+                        con.execute(
+                            """
+                            INSERT INTO alfa_events
+                                (ts_berlin, bucket, severity, event_type, summary, details_json)
+                            VALUES (?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                ev["ts_berlin"],
+                                ev["bucket"],
+                                ev["severity"],
+                                ev["event_type"],
+                                ev["summary"],
+                                ev["details_json"],
+                            ),
+                        )'''
+    if old_flush not in text:
+        raise RuntimeError("alfa_wlan.py: gebuendelter Schreibvorgang unerwartet")
+    text = text.replace(old_flush, new_flush, 1)
+    # Export redigieren, nur in der CSV-Ausgabe
+    old_exp = '''                ev["summary"],
+                ev["details_json"],
+            ])'''
+    new_exp = '''                ev["summary"],
+                export_details_redact(ev["details_json"], salt=stamp),
+            ])'''
     if old_exp not in text:
-        raise RuntimeError("alfa_wlan.py: Export-Anker fehlt")
+        raise RuntimeError("alfa_wlan.py: CSV-Export-Anker fehlt")
     text = text.replace(old_exp, new_exp, 1)
     old_json_ev = '"events": events,'
     # JSON-Export ebenfalls redigieren
@@ -613,9 +676,11 @@ CHRONIK_NEW = r'''          var er = [];
                 var sa = tsSec(start), sb = tsSec(end);
                 dauer = (sa != null && sb != null) ? Math.abs(sb-sa) : dauer;
                 open = false;
-                extra += '<div class="dr-ev-msg">Zeitraum ' + esc4c(String(start).slice(11,19) || "–")
-                  + "–" + esc4c(String(end).slice(11,19) || "–")
-                  + " · Dauer " + esc4c(dauerTxt(dauer))
+                extra += '<div class="dr-ev-msg">Aufgezeichnet vom ersten bis zum letzten Eintrag '
+                  + esc4c(String(start).slice(11,19) || "–")
+                  + " bis " + esc4c(String(end).slice(11,19) || "–")
+                  + " · Spanne " + esc4c(dauerTxt(dauer))
+                  + " · tatsächliches Ende damals nicht gespeichert"
                   + " · " + e._grp.length + " Einträge wegen der 5-Minuten-Sperre zusammengefasst</div>";
                 extra += '<div class="dr-ev-msg">Ausgefallene Access Points: damals nicht gespeichert.</div>';
               }else if(d.episode_id){
@@ -707,14 +772,17 @@ def _sonde_ensure_cols(con):
         con.execute("ALTER TABLE sonden_log ADD COLUMN last_pkts TEXT")
 
 
-def _fmt_sonde_zeit(ts):
+def _fmt_sonde_zeit(ts, mit_datum=False):
     try:
-        return datetime.datetime.fromtimestamp(float(ts), tz=_TZ_BERLIN).strftime("%H:%M:%S")
+        dt = datetime.datetime.fromtimestamp(float(ts), tz=_TZ_BERLIN)
     except Exception:
         try:
-            return datetime.datetime.fromtimestamp(float(ts)).strftime("%H:%M:%S")
+            dt = datetime.datetime.fromtimestamp(float(ts))
         except Exception:
             return "–"
+    if mit_datum:
+        return dt.strftime("%d.%m.%Y %H:%M:%S")
+    return dt.strftime("%H:%M:%S")
 
 
 def sonde_funk_sicht(db_path=None, now=None):
@@ -810,8 +878,8 @@ def sonde_funk_sicht(db_path=None, now=None):
                 "serial": r[0] or "",
                 "typ": r[1] or "",
                 "startort": r[2] or "Unbekannt",
-                "von": _fmt_sonde_zeit(r[3]) if r[3] else "–",
-                "bis": _fmt_sonde_zeit(r[4]) if r[4] else "–",
+                "von": _fmt_sonde_zeit(r[3], mit_datum=True) if r[3] else "–",
+                "bis": _fmt_sonde_zeit(r[4], mit_datum=True) if r[4] else "–",
                 "von_ts": r[3],
                 "bis_ts": r[4],
                 "max_alt_m": int(round(r[5])) if r[5] is not None else None,
@@ -940,7 +1008,7 @@ def patch_wetter(text):
     if mark not in text:
         raise RuntimeError("wetter_mos.py: sonde_ingest_udp fehlt")
     # datetime Import?
-    if "import datetime" not in text and "datetime.datetime" in SONDE_FUNK_FN:
+    if not re.search(r"(?m)^import datetime\b", text) and "datetime.datetime" in SONDE_FUNK_FN:
         text = text.replace("import time\n", "import datetime\nimport time\n", 1)
     # _TZ_BERLIN
     if "_TZ_BERLIN" not in text:
@@ -1192,12 +1260,17 @@ def apply_tree(app_dir, fullcheck_path, do_restart, skip_lock):
     print("dashboard.py sha16", dash_sha[:16], "bytes", len(dash_new.encode("utf-8")))
 
     if do_restart and live:
+        failed = []
         for svc in (ALFA_SERVICE, DASH_SERVICE):
-            rc = subprocess.call(["systemctl", "restart", svc])
+            rc = subprocess.call(["sudo", "systemctl", "restart", svc])
             if rc != 0:
-                print("HINWEIS: Neustart", svc, "ohne sudo fehlgeschlagen, Code liegt bereit")
-                return 4
-            print("neu gestartet:", svc)
+                failed.append(svc)
+                print("Neustart fehlgeschlagen:", svc)
+            else:
+                print("neu gestartet:", svc)
+        if failed:
+            print("Dateien sind neu. Noch neu starten: sudo systemctl restart " + " ".join(failed))
+            return 4
         time.sleep(2)
     return 0
 
@@ -1265,6 +1338,46 @@ def selftest():
         r2 = eng.evaluate_blackout_jammer(now_mono=now_m + 5)
         if eng._bj_episode is None or eng._bj_episode.get("episode_id") != ep.get("episode_id"):
             raise RuntimeError("Wiederholung hat neue Episode erzeugt")
+        import sqlite3 as _sql
+        con = _sql.connect(db)
+        try:
+            like = '%"episode_id":"' + str(ep.get("episode_id")) + '"%'
+            n1 = con.execute(
+                "SELECT COUNT(*) FROM alfa_events WHERE details_json LIKE ?",
+                (like,),
+            ).fetchone()[0]
+            raw_det = con.execute(
+                "SELECT details_json FROM alfa_events WHERE details_json LIKE ? LIMIT 1",
+                (like,),
+            ).fetchone()
+        finally:
+            con.close()
+        if n1 != 1:
+            raise RuntimeError("Jammer-Episode nicht genau einmal gespeichert: %s" % n1)
+        if not raw_det or "aa:bb:cc:dd:ee:01" not in raw_det[0]:
+            raise RuntimeError("Datenbank enthaelt die AP-Liste nicht im Klartext")
+        # zweiter Tick innerhalb einer Minute darf die DB nicht erneut schreiben
+        if eng._bj_episode.get("last_db_mono") is None:
+            raise RuntimeError("erster Datenbankschreibzeitpunkt fehlt")
+        eng._pending_events.append({
+            "ts_berlin": ep.get("start_ts"),
+            "bucket": "home_bnd",
+            "severity": "alarm",
+            "event_type": "jammer_suspect",
+            "summary": "doppelt",
+            "details_json": '{"episode_id":"%s"}' % ep.get("episode_id"),
+        })
+        eng.maybe_sync(force=True)
+        con = _sql.connect(db)
+        try:
+            n2 = con.execute(
+                "SELECT COUNT(*) FROM alfa_events WHERE details_json LIKE ?",
+                (like,),
+            ).fetchone()[0]
+        finally:
+            con.close()
+        if n2 != 1:
+            raise RuntimeError("gebuendelter Schreibvorgang hat die Episode verdoppelt: %s" % n2)
         # zurueck auf normal: alle wieder aktiv
         for bssid in list(eng._ap_last_mono):
             eng._ap_last_mono[bssid] = (now_m + 6, "2g")
@@ -1311,7 +1424,7 @@ def selftest():
             with con:
                 con.execute(
                     "INSERT INTO sonden_log (serial, typ, startort, first_ts, last_ts, max_alt_m, hat_temp) VALUES (?,?,?,?,?,?,NULL)",
-                    ("OLD1", "RS41", "X", time.time() - 100, time.time() - 50, 10),
+                    ("OLD1", "RS41", "X", time.time() - 90000, time.time() - 80000, 10),
                 )
         finally:
             con.close()
@@ -1319,6 +1432,14 @@ def selftest():
         old = [x for x in sicht2["liste"] if x["serial"] == "OLD1"]
         if not old or old[0]["temp_txt"] != "Temperatur unbekannt":
             raise RuntimeError("alte Sonde falsch beschriftet: %s" % old)
+        if not old[0].get("von") or old[0]["von"].count(".") < 2 or " " not in old[0]["von"]:
+            raise RuntimeError("Sondenliste ohne Datum: %s" % old[0])
+        dro = _read(os.path.join(td, "drohnen_page.py"))
+        if "tatsächliches Ende damals nicht gespeichert" not in dro and "tatsaechliches Ende damals nicht gespeichert" not in dro:
+            # JS liegt escaped im Python-String
+            if "tats\\u00e4chliches Ende damals nicht gespeichert" not in dro and "tatsächliches Ende damals nicht gespeichert" not in dro:
+                if "erster bis zum letzten Eintrag" not in dro:
+                    raise RuntimeError("alte Jammer-Spanne nicht als Aufzeichnung gekennzeichnet")
 
         html = tb.inject_into_funk_html('<html><head></head><body><div class="grid"><div class="card">x</div></div></body></html>')
         if "tbSondeLive" not in html or "tbeam-sonde-js" not in html:
