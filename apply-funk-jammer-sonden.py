@@ -106,12 +106,6 @@ def _write(path, text):
     os.replace(tmp, path)
 
 
-def restart_locked(now=None):
-    now = now or datetime.now(BERLIN)
-    m = now.minute
-    return m >= 50 or m <= 4
-
-
 def _need_anchors(name, text):
     missing = [a for a in ANCHORS[name] if a not in text]
     if missing:
@@ -1187,11 +1181,8 @@ PATCHERS = {
 }
 
 
-def apply_tree(app_dir, fullcheck_path, do_restart, skip_lock):
+def apply_tree(app_dir, fullcheck_path, do_restart):
     live = os.path.abspath(app_dir) == os.path.abspath(DEFAULT_APP)
-    if live and not skip_lock and restart_locked():
-        print("STOP Neustart-Sperre Minute 50-04 Berlin, nichts geschrieben")
-        return 3
     for name in FILES:
         path = os.path.join(app_dir, name)
         if not os.path.isfile(path):
@@ -1283,11 +1274,11 @@ def selftest():
             shutil.copy2(os.path.join(src_root, name), os.path.join(td, name))
         fc = os.path.join(td, "fullcheck.sh")
         shutil.copy2(os.path.join(src_root, "fullcheck.sh"), fc)
-        rc = apply_tree(td, fc, do_restart=False, skip_lock=True)
+        rc = apply_tree(td, fc, do_restart=False)
         if rc != 0:
             raise RuntimeError("erster Lauf rc=%s" % rc)
         hashes1 = {n: _sha256(os.path.join(td, n))[0] for n in list(FILES) + ["fullcheck.sh"]}
-        rc2 = apply_tree(td, fc, do_restart=False, skip_lock=True)
+        rc2 = apply_tree(td, fc, do_restart=False)
         if rc2 != 0:
             raise RuntimeError("zweiter Lauf rc=%s" % rc2)
         hashes2 = {n: _sha256(os.path.join(td, n))[0] for n in list(FILES) + ["fullcheck.sh"]}
@@ -1305,7 +1296,7 @@ def selftest():
             t = _read(p).replace("#sdrUiCard .sl-sw{display:grid!important;", "#sdrUiCard .sl-sw{display:block!important;", 1)
             _write(p, t)
             try:
-                apply_tree(bad, None, do_restart=False, skip_lock=True)
+                apply_tree(bad, None, do_restart=False)
                 raise RuntimeError("unerwarteter Stand wurde nicht abgebrochen")
             except RuntimeError as exc:
                 if "unerwarteter" not in str(exc) and "Anker" not in str(exc) and "sl-sw" not in str(exc):
@@ -1473,13 +1464,12 @@ def main(argv=None):
     ap.add_argument("--app-dir", default=DEFAULT_APP)
     ap.add_argument("--fullcheck", default=DEFAULT_FULLCHECK)
     ap.add_argument("--no-restart", action="store_true")
-    ap.add_argument("--skip-lock", action="store_true")
     args = ap.parse_args(argv)
     if args.selftest:
         return selftest()
     fc = args.fullcheck if os.path.isfile(args.fullcheck) else None
     try:
-        return apply_tree(args.app_dir, fc, do_restart=not args.no_restart, skip_lock=args.skip_lock)
+        return apply_tree(args.app_dir, fc, do_restart=not args.no_restart)
     except Exception as exc:
         print("ABBRUCH ohne Aenderung:", exc)
         return 2
