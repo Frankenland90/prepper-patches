@@ -654,11 +654,51 @@ def rollback(bak_dir: str, targets: dict[str, str]) -> None:
             _chown_owner(dst)
 
 
+def _find_fullcheck(app_dir: str, explicit: str | None = None) -> str:
+    if explicit:
+        p = os.path.abspath(explicit)
+        if not os.path.isfile(p):
+            raise RuntimeError("Zieldatei fehlt: " + p)
+        return p
+    cands = [
+        os.path.join(app_dir, "fullcheck.sh"),
+        os.path.join(os.path.dirname(os.path.abspath(app_dir)), "fullcheck.sh"),
+        "/home/fmg/fullcheck.sh",
+    ]
+    seen: list[str] = []
+    for c in cands:
+        ac = os.path.abspath(c)
+        if ac in seen:
+            continue
+        seen.append(ac)
+        if os.path.isfile(ac):
+            return ac
+    raise RuntimeError("fullcheck.sh nicht gefunden (geprueft: %s)" % ", ".join(seen))
+
+
+def _detect_port(app_dir: str, explicit: int | None = None) -> int:
+    if explicit is not None:
+        return int(explicit)
+    try:
+        cfg = _read_text(os.path.join(app_dir, "config.py"))
+        for pat in (r"(?m)^\s*DASHBOARD_PORT\s*=\s*(\d+)", r"(?m)^\s*PORT\s*=\s*(\d+)"):
+            m = re.search(pat, cfg)
+            if m:
+                return int(m.group(1))
+    except Exception:
+        pass
+    return 5000
+
+
 def _http_get(url: str, timeout: int = 30) -> tuple[int, dict[str, str], bytes]:
     req = urllib.request.Request(url, headers={"User-Agent": "prepper-patch/" + MARKER})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        hdrs = {k.lower(): v for k, v in resp.headers.items()}
-        return resp.status, hdrs, resp.read()
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            hdrs = {k.lower(): v for k, v in resp.headers.items()}
+            return resp.status, hdrs, resp.read()
+    except urllib.error.HTTPError as exc:
+        hdrs = {k.lower(): v for k, v in exc.headers.items()} if exc.headers else {}
+        return exc.code, hdrs, b""
 
 
 def _wait_boot(base_url: str, max_s: int = 120) -> float:
@@ -686,9 +726,10 @@ def _check_headers(hdrs: dict[str, str]) -> int:
     return ok
 
 
-def apply_live(app_dir: str, backup_root: str) -> int:
+def apply_live(app_dir: str, backup_root: str, fullcheck_path: str | None = None, port: int | None = None) -> int:
     files = ("wetter_mos.py", "wetter_page.py", "dashboard.py", "fullcheck.sh")
-    targets = {f: os.path.join(app_dir, f) for f in files}
+    targets = {f: os.path.join(app_dir, f) for f in files if f != "fullcheck.sh"}
+    targets["fullcheck.sh"] = _find_fullcheck(app_dir, fullcheck_path)
     for f, p in targets.items():
         if not os.path.isfile(p):
             raise RuntimeError("Zieldatei fehlt: " + p)
@@ -730,7 +771,8 @@ def apply_live(app_dir: str, backup_root: str) -> int:
         if rc != 0:
             raise RuntimeError("systemctl restart %s fehlgeschlagen: %s" % (DASH_SERVICE, err[:200]))
 
-        base_url = "http://127.0.0.1:8080"
+        port_eff = _detect_port(app_dir, port)
+        base_url = "http://127.0.0.1:%d" % port_eff
         boot_s = _wait_boot(base_url, max_s=120)
 
         st_root, hdr_root, _ = _http_get(base_url + "/", timeout=30)
@@ -770,19 +812,19 @@ def apply_live(app_dir: str, backup_root: str) -> int:
         ch_s = "/".join("%s:%d" % (k, changes[k]) for k in ("mos", "page", "dash", "fc"))
         vgl = k4.get("vergleich") or {}
         print(
-            "OK %s: boot_s=%.1f, headers=%d/5, wetter=200, adsb=200, umwelt=200, api=200, alfa=%s, "
-            "tracebacks=%d, vergleich_status=%s, n_eval=%s, dash_pin=%s/%d, changes=%s, backup=%s"
-            % (MARKER, boot_s, h_ok, alfa_st, tb_n, vgl.get("status"), vgl.get("n_eval"),
-               dash_sha16, len(dash_bytes_b), ch_s, bak_dir)
+            "OK %s: port=%d, boot_s=%.1f, headers=%d/5, wetter=200, adsb=200, umwelt=200, api=200, alfa=%s, "
+            "tracebacks=%d, vergleich_status=%s, n_eval=%s, dash_pin=%s/%d, fc=%s, changes=%s, backup=%s"
+            % (MARKER, port_eff, boot_s, h_ok, alfa_st, tb_n, vgl.get("status"), vgl.get("n_eval"),
+               dash_sha16, len(dash_bytes_b), targets["fullcheck.sh"], ch_s, bak_dir)
         )
         return 0
     except Exception as exc:
-        print("FEHLER %s: %s — starte automatischen Rollback" % (MARKER, exc), file=sys.stderr)
-        rollback(bak_dir, targets)
+        print("FEHLER %s: %s — starte automatischen Rollback aus %s" % (MARKER, exc, bak_dir), file=sys.stderr)
         try:
+            rollback(bak_dir, targets)
             _run(["systemctl", "restart", DASH_SERVICE], timeout=60)
-        except Exception:
-            pass
+        except Exception as rb_exc:
+            print("Rollback-Warnung: %s" % rb_exc, file=sys.stderr)
         return 1
 
 
@@ -1059,11 +1101,13 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Prepper-Pi Patch " + MARKER)
     ap.add_argument("--selftest", action="store_true", help="Selbsttest in Temp-Verzeichnis ausfuehren")
     ap.add_argument("--app", default=DEFAULT_APP_DIR, help="Pfad zu prepper-dashboard")
+    ap.add_argument("--fullcheck", default=None, help="Optionaler Pfad zu fullcheck.sh")
+    ap.add_argument("--port", type=int, default=None, help="Optionaler Dashboard-Port (Standard aus config.py / 5000)")
     ap.add_argument("--backup-root", default=DEFAULT_BACKUP_ROOT, help="Backup-Basisverzeichnis")
     args = ap.parse_args()
     if args.selftest:
         return selftest()
-    return apply_live(args.app, args.backup_root)
+    return apply_live(args.app, args.backup_root, fullcheck_path=args.fullcheck, port=args.port)
 
 
 if __name__ == "__main__":
