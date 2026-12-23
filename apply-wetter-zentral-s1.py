@@ -1401,10 +1401,26 @@ def apply_live(app_dir: str, backup_root: str, fullcheck_path: str | None = None
         if st_a != 200 or "href='/wetter'" not in html_a:
             raise RuntimeError("/adsb Pruefung fehlgeschlagen (HTTP %d)" % st_a)
 
-        st_u, _, body_u = _http_get(base_url + "/umwelt", timeout=30)
+        st_u, hdr_u, body_u = _http_get(base_url + "/umwelt", timeout=30)
         html_u = body_u.decode("utf-8", errors="replace")
-        if st_u != 200 or "ADS-B Wetter · Prognose (3–12 h)" in html_u or 'id="adsbUmJs"' in html_u or 'href="/wetter"' not in html_u:
-            raise RuntimeError("/umwelt Pruefung fehlgeschlagen (HTTP %d)" % st_u)
+        u_prog = "ADS-B Wetter · Prognose (3–12 h)" in html_u
+        u_js = 'id="adsbUmJs"' in html_u
+        u_link = 'href="/wetter"' in html_u
+        u_mark = "<!-- adsbUmweltWetter -->" in html_u
+        u_grid = 'id="umwGrid"' in html_u
+        if st_u != 200 or u_prog or u_js or not u_link:
+            snips = []
+            for label, needle in (("prog", "ADS-B Wetter · Prognose (3–12 h)"), ("js", 'id="adsbUmJs"')):
+                pos = html_u.find(needle)
+                if pos >= 0:
+                    snips.append("%s_at=%d:%r" % (label, pos, html_u[max(0, pos - 40):pos + 80]))
+            ce = (hdr_u or {}).get("content-encoding", "")
+            ct = (hdr_u or {}).get("content-type", "")
+            raise RuntimeError(
+                "/umwelt Pruefung fehlgeschlagen (HTTP %d, prog=%s, js=%s, link=%s, mark=%s, grid=%s, len=%d, ce=%r, ct=%r%s)"
+                % (st_u, u_prog, u_js, u_link, u_mark, u_grid, len(html_u), ce, ct,
+                   ("; " + "; ".join(snips)) if snips else "")
+            )
 
         st_api, _, body_api = _http_get(base_url + "/api/wetter", timeout=30)
         if st_api != 200:
