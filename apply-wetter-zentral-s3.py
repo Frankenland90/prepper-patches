@@ -480,23 +480,21 @@ def patch_mos(txt: str) -> tuple[str, int]:
     out = _replace_once(out, old_sql, new_sql, "wetter_mos._SQL")
 
     # 1b. _sonde_db_laden ruft nach dem Laden von sonden_log automatisch sonde_profil_laden auf
-    old_load = (
-        '                    "punkte": [], "nullgrad_m": None, "max_alt": float(r[5] or 0.0),\n'
-        '                }\n'
-        '                n += 1\n'
-        '        return n'
+    pat_sl = r'(def _sonde_db_laden\(db_path, now=None\):.*?\n                n \+= 1\n)(        return n\b)'
+    ms_sl = list(re.finditer(pat_sl, out, re.S))
+    if len(ms_sl) != 1:
+        raise RuntimeError("wetter_mos._sonde_db_laden: Anker nicht eindeutig (count=%d)" % len(ms_sl))
+    m_sl = ms_sl[0]
+    out = (
+        out[:m_sl.start()]
+        + m_sl.group(1)
+        + '        try:\n'
+        + '            sonde_profil_laden(db_path, now=now, force=True)\n'
+        + '        except Exception:\n'
+        + '            pass\n'
+        + m_sl.group(2)
+        + out[m_sl.end():]
     )
-    new_load = (
-        '                    "punkte": [], "nullgrad_m": None, "max_alt": float(r[5] or 0.0),\n'
-        '                }\n'
-        '                n += 1\n'
-        '        try:\n'
-        '            sonde_profil_laden(db_path, now=now, force=True)\n'
-        '        except Exception:\n'
-        '            pass\n'
-        '        return n'
-    )
-    out = _replace_once(out, old_load, new_load, "wetter_mos._sonde_db_laden")
 
     # 1c. sonde_ingest_udp persistiert Aufstiegspunkte gedrosselt (alle 30 s) bzw. sofort bei Burst/Landung
     old_ing_start = '    pushes = []\n    with _SONDE_LOCK:'
