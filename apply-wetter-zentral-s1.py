@@ -990,16 +990,16 @@ ACARS_NEU_FN = (
     "             '  if(sig===WSIG) return; WSIG=sig;\\n'\n"
     "             '  var auf=istAuf(k,w.rot||!!(w.flug&&w.flug.auf)); REND[k]=auf;\\n'\n"
     "             '  var kc=w.rot?\"#fecaca\":(w.gelb?\"#eab308\":\"#e2e8f0\");\\n'\n"
-    "             '  var wl=\"<div style=\\'margin-top:4px;font-size:13px;color:#94a3b8\\'>Wetter, Kurzprognose & Datalink-Werte\"+(w.n?(\" (\"+w.n+\" Werte, 6 h)\"):\"\")+\" \\\\u2192 <a href=\\'/wetter\\' style=\\'color:#7dd3fc;text-decoration:underline;font-weight:600\\'>Wetterseite</a></div>\";\\n'\n"
+    "             '  var wl=\"<div style=\\'margin-top:4px;font-size:13px;color:#94a3b8\\'>Wetter, Kurzprognose \x26amp; Datalink-Werte\"+(w.n?(\" (\"+w.n+\" Werte, 6 h)\"):\"\")+\" \\\\u2192 <a href=\\'/wetter\\' style=\\'color:#7dd3fc;text-decoration:underline;font-weight:600\\'>Wetterseite</a></div>\";\\n'\n"
     "             '  var fl=\"\";\\n'\n"
     "             '  if(w.flug&&w.flug.zeilen){\\n'\n"
     "             '    var F=w.flug,cm={rot:\"#fecaca\",orange:\"#fdba74\",gelb:\"#eab308\"},fz=\"\";\\n'\n"
     "             '    fz=F.zeilen.length?F.zeilen.map(function(x){return \"<div style=\\'margin-top:4px\\'><span>\"+esc(x.punkt||\"\")+\"</span> <span style=\\'color:\"+(cm[x.lvl]||\"#e2e8f0\")+\"\\'>\"+esc(x.t)+\"</span>\"+(x.d?\"<div style=\\'padding-left:22px;font-size:12px;color:#94a3b8\\'>\"+esc(x.d)+\"</div>\":\"\")+\"</div>\";}).join(\"\"):\"<div style=\\'margin-top:4px;color:#94a3b8\\'><span>\"+esc(F.punkt_ruhe||\"\")+\"</span> \"+esc(F.ruhe||\"\")+\"</div>\";\\n'\n"
     "             '    if(F.mehr) fz+=\"<div style=\\'margin-top:3px;font-size:12px;color:#94a3b8\\'>+ \"+F.mehr+\" weitere aktive Warnung\"+(F.mehr===1?\"\":\"en\")+\"</div>\";\\n'\n"
-    "             '    fl=\"<div style=\\'margin-top:6px;padding-top:6px;border-top:1px solid #334155\\'><div style=\\'font-size:13px;font-weight:600;color:#94a3b8\\'>Flugwetter & Sperrungen</div>\"+fz+\"</div>\";\\n'\n"
+    "             '    fl=\"<div style=\\'margin-top:6px;padding-top:6px;border-top:1px solid #334155\\'><div style=\\'font-size:13px;font-weight:600;color:#94a3b8\\'>Flugwetter \x26amp; Sperrungen</div>\"+fz+\"</div>\";\\n'\n"
     "             '  }\\n'\n"
     "             '  var f=w.fuss?(\"<div style=\\'margin-top:4px;font-size:12px;color:#94a3b8\\'>\"+esc(w.fuss)+\"</div>\"):\"\";\\n'\n"
-    "             '  var titel=\"Flugwetter & Datalink-Hinweise\"+(w.n?(\" \\\\u00b7 \"+w.n+\" Werte\"):\"\");\\n'\n"
+    "             '  var titel=\"Flugwetter \x26amp; Datalink-Hinweise\"+(w.n?(\" \\\\u00b7 \"+w.n+\" Werte\"):\"\");\\n'\n"
     "             '  el.innerHTML=\"<details class=\\'acW\\' data-fk=\\'\"+esc(k)+\"\\'\"+(auf?\" open\":\"\")+\" style=\\'padding:6px 0;border-top:1px solid #334155\\'><summary style=\\'cursor:pointer;font-weight:600;color:\"+kc+\"\\'>\"+titel+\" <span style=\\'font-weight:400;color:#94a3b8;font-size:13px\\'>\\\\u00b7 \"+esc(zt(w.ts,w.stand)||\"\\\\u2013\")+\"</span></summary>\"+wl+fl+f+\"</details>\";\\n'\n"
     "             '}\\n' + _K_ALT_FN)\n"
 )
@@ -1011,8 +1011,8 @@ UMW_JS = ""
 
 def umwelt_karte(cls="card full"):
     \"\"\"Schlanke statische Verweis-Karte auf /wetter (kein doppelter Wetterblock, kein JS-Polling auf /umwelt).\"\"\"
-    return ('<div class="%s" id="%s">%s\\n    <div class="title">🌤 Wetter & Prognose</div>\\n'
-            '    <div class="aw-txt">Online-Wetter, gemeinsame Prognose (inkl. ADS-B, Datalink & Sonde) und Sensor-Ampel liegen gebündelt auf der '
+    return ('<div class="%s" id="%s">%s\\n    <div class="title">🌤 Wetter \x26amp; Prognose</div>\\n'
+            '    <div class="aw-txt">Online-Wetter, gemeinsame Prognose (inkl. ADS-B, Datalink \x26amp; Sonde) und Sensor-Ampel liegen gebündelt auf der '
             '<a href="/wetter" style="color:#7dd3fc;text-decoration:underline;font-weight:600">Wetterseite →</a></div>\\n  </div>\\n' % (_e(cls), UMW_ID, UMW_MARK))
 
 
@@ -1183,7 +1183,7 @@ def patch_acars(txt: str) -> tuple[str, int]:
         raise RuntimeError("acars_wetter.py: _K_NEU_FN-Block nicht gefunden")
     out = txt[:s] + ACARS_NEU_FN.rstrip("\n") + txt[e:]
     old_st = '        assert "Kurzprognose (3\\\\u201312 h)" in kk and kk.index("Kurzprognose") < kk.index("+p+z+fl+f+"), "Prognose muss oben stehen"'
-    old_st2 = '        assert kk.count("acf__wetter") >= 2 and "istAuf(k,w.rot||" in kk and "w.prognose" in kk and "w.flug" in kk and "Flugwetter & Sperrungen" in kk'
+    old_st2 = '        assert kk.count("acf__wetter") >= 2 and "istAuf(k,w.rot||" in kk and "w.prognose" in kk and "w.flug" in kk and "Flugwetter \x26amp; Sperrungen" in kk'
     if old_st not in out or old_st2 not in out:
         raise RuntimeError("acars_wetter.py: selftest-Anker nicht gefunden")
     out = out.replace(
@@ -1193,7 +1193,7 @@ def patch_acars(txt: str) -> tuple[str, int]:
     )
     out = out.replace(
         old_st2,
-        '        assert kk.count("acf__wetter") >= 2 and "istAuf(k,w.rot||" in kk and "w.flug" in kk and "Flugwetter & Sperrungen" in kk',
+        '        assert kk.count("acf__wetter") >= 2 and "istAuf(k,w.rot||" in kk and "w.flug" in kk and "Flugwetter \x26amp; Sperrungen" in kk',
         1,
     )
     ast.parse(out)
@@ -1529,7 +1529,7 @@ def selftest() -> int:
         rc_n1, _, err_n1 = _run(["node", "--check", js_wp], timeout=15)
         assert rc_n1 == 0, err_n1
         ac_card = aw.karte_patch(aw._K_ALT_BOX + aw._K_ALT_DA + aw._K_ALT_ZEIGEN + aw._K_ALT_FN + "}\n")
-        assert "href='/wetter'" in ac_card and "Kurzprognose (3\\u201312 h)" not in ac_card and "Flugwetter & Sperrungen" in ac_card
+        assert "href='/wetter'" in ac_card and "Kurzprognose (3\\u201312 h)" not in ac_card and "Flugwetter \x26amp; Sperrungen" in ac_card
         n_ok += 1
         print("10 node --check wetter_page JS & /adsb Datalink-Karte ok")
 
@@ -1583,7 +1583,7 @@ console.log("DOM_RENDER_OK");
         )
         u1 = ax.umwelt_patch(umw_html)
         assert 'href="/wetter"' in u1 and "Prognose (3–12 h)" not in u1 and 'id="adsbUmJs"' not in u1
-        assert '<div class="title">🌤 Wetter & Prognose</div>' in u1
+        assert '<div class="title">🌤 Wetter \x26amp; Prognose</div>' in u1
         n_ok += 1
         print("12 /umwelt Verweis-Karte (ohne doppelte Prognose & ohne JS-Polling) ok")
 
