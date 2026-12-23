@@ -680,11 +680,29 @@ def rollback(bak_dir: str, targets: dict[str, str]) -> None:
             _chown_owner(dst)
 
 
+def _detect_port(app_dir: str, explicit: int | None = None) -> int:
+    if explicit is not None:
+        return int(explicit)
+    try:
+        cfg = _read_text(os.path.join(app_dir, "config.py"))
+        for pat in (r"(?m)^\s*DASHBOARD_PORT\s*=\s*(\d+)", r"(?m)^\s*PORT\s*=\s*(\d+)"):
+            m = re.search(pat, cfg)
+            if m:
+                return int(m.group(1))
+    except Exception:
+        pass
+    return 5000
+
+
 def _http_get(url: str, timeout: int = 30) -> tuple[int, dict[str, str], bytes]:
     req = urllib.request.Request(url, headers={"User-Agent": "prepper-patch/" + MARKER})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        hdrs = {k.lower(): v for k, v in resp.headers.items()}
-        return resp.status, hdrs, resp.read()
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            hdrs = {k.lower(): v for k, v in resp.headers.items()}
+            return resp.status, hdrs, resp.read()
+    except urllib.error.HTTPError as exc:
+        hdrs = {k.lower(): v for k, v in exc.headers.items()} if exc.headers else {}
+        return exc.code, hdrs, b""
 
 
 def _wait_boot(base_url: str, max_s: int = 120) -> float:
@@ -712,7 +730,7 @@ def _check_headers(hdrs: dict[str, str]) -> int:
     return ok
 
 
-def apply_live(app_dir: str, backup_root: str) -> int:
+def apply_live(app_dir: str, backup_root: str, port: int | None = None) -> int:
     files = ("wetter_mos.py", "wetter_page.py")
     targets = {f: os.path.join(app_dir, f) for f in files}
     for f, p in targets.items():
@@ -735,15 +753,17 @@ def apply_live(app_dir: str, backup_root: str) -> int:
 
         for f in files:
             if patched[f] != raw[f]:
+                mode = os.stat(targets[f]).st_mode
                 tmp_p = targets[f] + ".tmp." + str(os.getpid())
                 _write_text(tmp_p, patched[f])
+                os.chmod(tmp_p, mode)
                 _chown_owner(tmp_p)
                 os.replace(tmp_p, targets[f])
 
         # Modul-Selftests vor Neustart
         for mod in ("wetter_mos.py", "wetter_page.py"):
             cmd = [sys.executable, targets[mod]] + (["selftest"] if mod == "wetter_mos.py" else [])
-            rc, out, err = _run(cmd, timeout=45)
+            rc, out, err = _run(cmd, timeout=120)
             if rc != 0:
                 raise RuntimeError("%s selftest fehlgeschlagen: %s %s" % (mod, out[-300:], err[-300:]))
 
@@ -753,7 +773,8 @@ def apply_live(app_dir: str, backup_root: str) -> int:
         if rc != 0:
             raise RuntimeError("systemctl restart %s fehlgeschlagen: %s" % (DASH_SERVICE, err.strip()))
 
-        base_url = "http://127.0.0.1:8080"
+        port_eff = _detect_port(app_dir, port)
+        base_url = "http://127.0.0.1:%d" % port_eff
         boot_s = _wait_boot(base_url, max_s=120)
 
         statuses: dict[str, int] = {}
@@ -766,6 +787,9 @@ def apply_live(app_dir: str, backup_root: str) -> int:
                 raise RuntimeError("HTTP %d auf %s" % (st, path))
             if path == "/wetter":
                 hdr_n = _check_headers(hdrs)
+                html_w = body.decode("utf-8", "replace")
+                if "wetterpage-6" not in html_w or "Mesh-1-Umwelt-Nodes" not in html_w:
+                    raise RuntimeError("/wetter HTML-Marker (wetterpage-6 / Mesh-1-Umwelt-Nodes) fehlen")
             if path == "/api/wetter":
                 api_j = json.loads(body.decode("utf-8", "replace"))
 
@@ -793,10 +817,10 @@ def apply_live(app_dir: str, backup_root: str) -> int:
             raise RuntimeError("%d Traceback(s) im Journal nach Neustart" % tb_n)
 
         print(
-            "OK %s: boot_s=%.1f, headers=%d/5, root=%d, wetter=%d, adsb=%d, umwelt=%d, api=%d, "
+            "OK %s: port=%d, boot_s=%.1f, headers=%d/5, root=%d, wetter=%d, adsb=%d, umwelt=%d, api=%d, "
             "page=%s, mesh1=%s, alfa=%s, tracebacks=%d, changes=mos:%d/page:%d, backup=%s"
             % (
-                MARKER, boot_s, hdr_n, statuses["/"], statuses["/wetter"], statuses["/adsb"],
+                MARKER, port_eff, boot_s, hdr_n, statuses["/"], statuses["/wetter"], statuses["/adsb"],
                 statuses["/umwelt"], statuses["/api/wetter"], api_j.get("page"),
                 m1_row.get("ampel"), alfa, tb_n, changes["mos"], changes["page"], bak_dir,
             )
@@ -1079,11 +1103,12 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Prepper-Pi Patch " + MARKER)
     ap.add_argument("--selftest", action="store_true", help="Selbsttest in Temp-Verzeichnis ausfuehren")
     ap.add_argument("--app", default=DEFAULT_APP_DIR, help="Pfad zu prepper-dashboard")
+    ap.add_argument("--port", type=int, default=None, help="Optionaler Dashboard-Port (Standard aus config.py / 5000)")
     ap.add_argument("--backup-root", default=DEFAULT_BACKUP_ROOT, help="Backup-Basisverzeichnis")
     args = ap.parse_args()
     if args.selftest:
         return selftest()
-    return apply_live(args.app, args.backup_root)
+    return apply_live(args.app, args.backup_root, port=args.port)
 
 
 if __name__ == "__main__":
