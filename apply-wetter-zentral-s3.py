@@ -705,15 +705,19 @@ def _http_get(url: str, timeout: int = 30) -> tuple[int, dict[str, str], bytes]:
         return exc.code, hdrs, b""
 
 
-def _wait_boot(base_url: str, max_s: int = 120) -> float:
+def _wait_boot(base_url: str, max_s: int = 180) -> float:
     t0 = time.monotonic()
     last_err = ""
     while time.monotonic() - t0 < max_s:
         try:
-            st, _, _ = _http_get(base_url + "/", timeout=25)
+            st, _, body = _http_get(base_url + "/", timeout=25)
             if st == 200:
-                return round(time.monotonic() - t0, 1)
-            last_err = "HTTP %d" % st
+                if b'id="sbLoading"' in (body or b""):
+                    last_err = "sbLoading"
+                else:
+                    return round(time.monotonic() - t0, 1)
+            else:
+                last_err = "HTTP %d" % st
         except Exception as e:
             last_err = "%s: %s" % (type(e).__name__, e)
         time.sleep(2.0)
