@@ -1309,15 +1309,19 @@ def _http_get(url: str, timeout: int = 30) -> tuple[int, dict[str, str], bytes]:
         return exc.code, hdrs, b""
 
 
-def _wait_boot(base_url: str, max_s: int = 120) -> float:
+def _wait_boot(base_url: str, max_s: int = 180) -> float:
     t0 = time.monotonic()
     last_err = ""
     while time.monotonic() - t0 < max_s:
         try:
-            st, _, _ = _http_get(base_url + "/", timeout=25)
+            st, _, body = _http_get(base_url + "/", timeout=25)
             if st == 200:
-                return round(time.monotonic() - t0, 1)
-            last_err = "HTTP %d" % st
+                if b'id="sbLoading"' in (body or b""):
+                    last_err = "sbLoading"
+                else:
+                    return round(time.monotonic() - t0, 1)
+            else:
+                last_err = "HTTP %d" % st
         except Exception as e:
             last_err = "%s: %s" % (type(e).__name__, e)
         time.sleep(2.0)
@@ -1401,8 +1405,14 @@ def apply_live(app_dir: str, backup_root: str, fullcheck_path: str | None = None
         if st_a != 200 or "href='/wetter'" not in html_a:
             raise RuntimeError("/adsb Pruefung fehlgeschlagen (HTTP %d)" % st_a)
 
-        st_u, hdr_u, body_u = _http_get(base_url + "/umwelt", timeout=30)
-        html_u = body_u.decode("utf-8", errors="replace")
+        st_u, hdr_u, body_u = 0, {}, b""
+        html_u = ""
+        for _u_try in range(20):
+            st_u, hdr_u, body_u = _http_get(base_url + "/umwelt", timeout=30)
+            html_u = body_u.decode("utf-8", errors="replace")
+            if st_u == 200 and 'id="sbLoading"' not in html_u:
+                break
+            time.sleep(2.0)
         u_prog = "ADS-B Wetter · Prognose (3–12 h)" in html_u
         u_js = 'id="adsbUmJs"' in html_u
         u_link = 'href="/wetter"' in html_u
