@@ -1416,9 +1416,13 @@ def apply_live(app_dir: str, backup_root: str, fullcheck_path: str | None = None
                     snips.append("%s_at=%d:%r" % (label, pos, html_u[max(0, pos - 40):pos + 80]))
             ce = (hdr_u or {}).get("content-encoding", "")
             ct = (hdr_u or {}).get("content-type", "")
+            m_t = re.search(r"<title[^>]*>(.*?)</title>", html_u, re.I | re.S)
+            u_title = m_t.group(1).strip()[:80] if m_t else ""
+            u_head = html_u[:220]
+            u_tail = html_u[-220:]
             raise RuntimeError(
-                "/umwelt Pruefung fehlgeschlagen (HTTP %d, prog=%s, js=%s, link=%s, mark=%s, grid=%s, len=%d, ce=%r, ct=%r%s)"
-                % (st_u, u_prog, u_js, u_link, u_mark, u_grid, len(html_u), ce, ct,
+                "/umwelt Pruefung fehlgeschlagen (HTTP %d, prog=%s, js=%s, link=%s, mark=%s, grid=%s, len=%d, ce=%r, ct=%r, title=%r, head=%r, tail=%r%s)"
+                % (st_u, u_prog, u_js, u_link, u_mark, u_grid, len(html_u), ce, ct, u_title, u_head, u_tail,
                    ("; " + "; ".join(snips)) if snips else "")
             )
 
