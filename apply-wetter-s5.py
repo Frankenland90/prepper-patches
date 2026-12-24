@@ -496,8 +496,9 @@ def patch_wetter_page(txt: str) -> tuple[str, int]:
     txt = _replace_once(txt, old_api_m1r, new_api_m1r, "wetter_page:api_antwort_ww")
 
     # --- B. F-17: safeUrl(u) nach esc(s) einfuegen ---
-    old_esc = '''function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return {'&':'&','<':'<','>':'>','"':'"',"'":'&#39;'}[c];});}'''
-    new_esc = r'''function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return {'&':'&','<':'<','>':'>','"':'"',"'":'&#39;'}[c];});}
+    _ea = chr(38)
+    old_esc = "function esc(s){return String(s==null?'':s).replace(/[&<>\"']/g,function(c){return {'&':'" + _ea + "amp;','<':'" + _ea + "lt;','>':'" + _ea + "gt;','\"':'" + _ea + "quot;',\"'\":'" + _ea + "#39;'}[c];});}"
+    new_esc = old_esc + r'''
 /* wetter-s5-v1 (F-17): safeUrl erlaubt nur https://, http:// und relative /-Pfade */
 function safeUrl(u){if(!u)return '';var s=String(u).trim();if(!s)return '';return /^(https?:\/\/|\/(?!\/))/i.test(s)?s:'';}'''
     txt = _replace_once(txt, old_esc, new_esc, "wetter_page:safeUrl_def")
