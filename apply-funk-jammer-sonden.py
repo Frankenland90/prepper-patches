@@ -68,7 +68,6 @@ ANCHORS = {
     ),
     "tbeam_status.py": (
         "def render_card_html(snap=None, now_ts=None):",
-        "'<div class=\"tb-detail\">'",
         "def api_payload():",
         "def inject_into_funk_html(html_text, snap=None, now_ts=None):",
     ),
@@ -1073,12 +1072,18 @@ def patch_tbeam(text):
     if TB_CSS_ADD not in text:
         text = text.replace("</style>\"\"\"", TB_CSS_ADD + "\n</style>\"\"\"", 1)
     old = "'<div class=\"tb-detail\">'"
-    # nur die erfolgreiche Karte, nicht den Fehlerzweig mit leerem Detail
-    count = text.count("'<div class=\"tb-detail\">'")
-    if count < 1:
-        raise RuntimeError("tbeam_status.py: tb-detail fehlt")
-    insert = "'" + _sonde_block_html() + "'\n            '<div class=\"tb-detail\">'"
-    text = text.replace("'<div class=\"tb-detail\">'", insert, 1)
+    slim = "'</div></div>'\n        )\n    except Exception:"
+    if text.count(old) >= 1:
+        insert = "'" + _sonde_block_html() + "'\n            '<div class=\"tb-detail\">'"
+        text = text.replace(old, insert, 1)
+    elif slim in text:
+        text = text.replace(
+            slim,
+            "'</div>'\n            '" + _sonde_block_html() + "'\n            '</div>'\n        )\n    except Exception:",
+            1,
+        )
+    else:
+        raise RuntimeError("tbeam_status.py: Kartenanker fehlt")
     # API um Sonden-Sicht erweitern
     old_api = '''    snap = get_snapshot(trigger_poll=True)
     out = dict(snap)
@@ -1320,9 +1325,13 @@ def selftest():
             eng.baseline[bssid] = {"bssid_key": bssid, "bucket": "neighbor", "ssid_tag": "Nach%d" % i}
             eng._ap_last_mono[bssid] = (now_m - (10 if i == 0 else 200), "2g")
         # active window 90s: only i==0 fresh? I set i==0 to now-10, others now-200 which is outside 90 but inside 600.
+        jammer_aus = "drohnen-bereinigung-v2" in _read(os.path.join(td, "alfa_wlan.py"))
+        if jammer_aus:
+            eng.power_status_fn = lambda: {"grid_ok": False}
         r1 = eng.evaluate_blackout_jammer(now_mono=now_m)
-        if r1.get("state") != "jammer":
-            raise RuntimeError("Jammer nicht erkannt: %s" % r1)
+        want = "blackout" if jammer_aus else "jammer"
+        if r1.get("state") != want:
+            raise RuntimeError("%s nicht erkannt: %s" % (want, r1))
         ep = eng._bj_episode
         if not ep or not ep.get("aps_down"):
             raise RuntimeError("ausgefallene APs fehlen")
