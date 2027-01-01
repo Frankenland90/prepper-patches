@@ -29,7 +29,14 @@ TIMEOUT = 30
 MAX_FILE = 2 * 1024 * 1024
 MAX_DEPTH = 3
 
-CODE_EXT = {".py", ".sh", ".html", ".htm", ".js", ".css"}
+CODE_EXT = {".py", ".sh"}
+REFERENCE_JSON = {
+    "static/bor-kontur.json",
+    "alfa_oui_db.json",
+    "blackout_radar_targets.json",
+    "geo_relevanz.json",
+}
+CREDENTIAL_DETAILS = {}
 JSON_EXT = {".json"}
 
 SKIP_DIR_NAMES = {
@@ -264,6 +271,24 @@ def out(message):
         pass
 
 
+def allowed_file(rel):
+    try:
+        path = rel.replace(os.sep, "/")
+        parts = path.split("/")
+        if not parts or any(part in ("", ".", "..") for part in parts):
+            return False
+        if path in REFERENCE_JSON:
+            return True
+        ext = os.path.splitext(parts[-1])[1]
+        if ext in (".py", ".sh"):
+            return True
+        if len(parts) >= 2 and parts[0] == "static" and ext in (".js", ".css"):
+            return True
+        return False
+    except Exception:
+        return False
+
+
 def excluded_reason(rel, is_dir):
     try:
         parts = rel_parts(rel)
@@ -274,6 +299,9 @@ def excluded_reason(rel, is_dir):
         for part in dirs:
             if (
                 part in SKIP_DIR_NAMES
+                or part in ("flugfunk-audio", "attic", "apply-archiv", "bak-archiv")
+                or part.startswith("archiv-")
+                or part.startswith("archive-")
                 or part.startswith("backup")
                 or part.endswith(".bak")
                 or part.endswith("-tiles")
@@ -291,24 +319,140 @@ def excluded_reason(rel, is_dir):
             return "ausgeschlossene Datei"
         if low.endswith(SKIP_SUFFIXES):
             return "ausgeschlossene Endung"
-        if low.startswith("backup"):
+        if low.startswith("backup") or ".bak-" in low or ".bak." in low:
             return "Backup"
-        if "zusatzinfo" in low and low.endswith(".json"):
-            return "Zustandsdatei"
-        ext = os.path.splitext(low)[1]
-        if ext in JSON_EXT and DATA_NAME.search(low):
-            return "Live-Daten"
-        if ext not in CODE_EXT and ext not in JSON_EXT:
+        if name.startswith("."):
+            return "versteckte Datei"
+        if ".local." in low:
+            return "lokale Daten"
+        if not allowed_file(rel.replace(os.sep, "/")):
+            if low.endswith(".json"):
+                return "JSON nicht in Positivliste"
             return "kein Code"
         return None
     except Exception:
         return "nicht pruefbar"
 
 
+PRIVATE_LOCATION = re.compile(
+    r"home|zuhause|zu_hause|wohnort|wohnung|adresse|address|privat|private|"
+    r"kaeswasser|käswasser|gps|mein_standort|my_location",
+    re.IGNORECASE,
+)
+
+RADAR_TOP_FIELDS = {
+    "filters", "generated", "marker", "source", "targets", "uplink",
+    "uplink_anchor_id", "hinweise",
+}
+RADAR_TARGET_FIELDS = {
+    "asn", "id", "ip", "lat", "lon", "level", "reserve", "role", "zone",
+    "sub_zone", "near_plant", "ort", "is_active",
+}
+
+
+def home_coordinates():
+    """Liest Standortkoordinaten nur lokal aus der App, zum Vergleich."""
+    try:
+        import ast
+        pairs = set()
+        for filename in ("dashboard.py", "acars_wetter.py", "adsb_erweitert.py", "alfa_drohnen.py"):
+            path = os.path.join(SOURCE, filename)
+            if not os.path.isfile(path) or os.path.islink(path):
+                continue
+            with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                text = fh.read(MAX_FILE + 1)
+            for match in re.finditer(
+                r"\bhome\)?\s*\|\|\s*\{\s*lat\s*:\s*(-?\d+(?:\.\d+)?)\s*,\s*lon\s*:\s*(-?\d+(?:\.\d+)?)",
+                text,
+            ):
+                pairs.add((float(match.group(1)), float(match.group(2))))
+            for match in re.finditer(
+                r"(?m)^[ \t]*(?:HOME|HOME_FIX|_KALCH)[ \t]*=[ \t]*(\([^\n)]*\))",
+                text,
+            ):
+                try:
+                    value = ast.literal_eval(match.group(1))
+                    if isinstance(value, tuple) and len(value) == 2:
+                        pairs.add((float(value[0]), float(value[1])))
+                except Exception:
+                    continue
+            lat = re.search(r"(?m)^FALLBACK_PI_LAT[ \t]*=[ \t]*(-?\d+(?:\.\d+)?)", text)
+            lon = re.search(r"(?m)^FALLBACK_PI_LON[ \t]*=[ \t]*(-?\d+(?:\.\d+)?)", text)
+            if lat and lon:
+                pairs.add((float(lat.group(1)), float(lon.group(1))))
+        return sorted(pairs)
+    except Exception:
+        return []
+
+
+def radar_private(data):
+    try:
+        doc = json.loads(data.decode("utf-8"))
+        if not isinstance(doc, dict) or not isinstance(doc.get("targets"), list):
+            return True
+        if set(doc) - RADAR_TOP_FIELDS:
+            return True
+        home_coords = home_coordinates()
+        if not home_coords:
+            return True
+
+        def near_home(first, second):
+            try:
+                a = float(first)
+                b = float(second)
+                for hlat, hlon in home_coords:
+                    if (
+                        (abs(a - hlat) < 0.015 and abs(b - hlon) < 0.025)
+                        or (abs(b - hlat) < 0.015 and abs(a - hlon) < 0.025)
+                    ):
+                        return True
+                return False
+            except Exception:
+                return True
+
+        home_strings = [("%.3f" % c) for pair in home_coords for c in pair]
+
+        def walk(value):
+            try:
+                if isinstance(value, dict):
+                    for key, item in value.items():
+                        if PRIVATE_LOCATION.search(str(key)) or walk(item):
+                            return True
+                elif isinstance(value, list):
+                    for item in value:
+                        if walk(item):
+                            return True
+                elif isinstance(value, str):
+                    text = value
+                    # Die Filterangabe beschreibt oeffentliche RIPE-Atlas-Sonden.
+                    text = re.sub(r"\bhome fuer last_mile\b", "", text)
+                    if PRIVATE_LOCATION.search(text):
+                        return True
+                    if any(place in text for place in home_strings):
+                        return True
+                return False
+            except Exception:
+                return True
+
+        if walk(doc):
+            return True
+        for target in doc["targets"]:
+            if not isinstance(target, dict) or set(target) - RADAR_TARGET_FIELDS:
+                return True
+            lat = target.get("lat")
+            lon = target.get("lon")
+            if lat is not None and lon is not None and near_home(lat, lon):
+                return True
+        return False
+    except Exception:
+        return True
+
+
 def collect(root):
     chosen = []
     skipped = []
     try:
+        CREDENTIAL_DETAILS.clear()
         if not os.path.isdir(root):
             raise Abort("Abbruch: " + root + " ist kein Ordner.")
         out("Suche Dateien…")
@@ -418,6 +562,20 @@ def collect(root):
                     continue
                 if hits:
                     skipped.append((rel, "moegliche Zugangsdaten"))
+                    names = sorted({kind for _, kind in hits})
+                    details = []
+                    for kind in names:
+                        count = sum(1 for _, k in hits if k == kind)
+                        lines_hit = sorted({line for line, k in hits if k == kind})
+                        details.append(
+                            kind + " [" + str(count) + " Treffer, Zeile "
+                            + ", ".join(str(line) for line in lines_hit[:20])
+                            + (", …" if len(lines_hit) > 20 else "") + "]"
+                        )
+                    CREDENTIAL_DETAILS[rel] = details
+                    continue
+                if rel == "blackout_radar_targets.json" and radar_private(data):
+                    skipped.append((rel, "moegliche private Standortdaten oder unbekanntes Format"))
                     continue
                 digest = hashlib.sha256(data).hexdigest()
                 chosen.append({"rel": rel, "size": len(data), "sha256": digest, "data": data})
@@ -479,6 +637,8 @@ def show_plan(chosen, skipped, upload_mode=False):
         out("Moegliche Zugangsdaten (nicht hochgeladen): " + str(len(credentials)))
         for rel in credentials:
             out("    " + rel)
+            for detail in CREDENTIAL_DETAILS.get(rel, []):
+                out("      Muster: " + detail)
         out("MANIFEST.txt wird beim Upload mit hochgeladen.")
         out("Es wurde noch nichts hochgeladen." if upload_mode else "Es wurde nichts hochgeladen.")
     except Exception:
@@ -490,6 +650,13 @@ def upload(chosen):
     headers = None
     state = {"created": False}
     try:
+        for item in chosen:
+            if excluded_reason(item["rel"], False) is not None or not allowed_file(item["rel"]):
+                raise Abort("Abbruch: Eine Datei ist nicht in der Positivliste. Nichts hochgeladen.")
+            if scan(item["data"]):
+                raise Abort("Abbruch: Eine Datei enthaelt moegliche Zugangsdaten. Nichts hochgeladen.")
+            if item["rel"] == "blackout_radar_targets.json" and radar_private(item["data"]):
+                raise Abort("Abbruch: Moegliche private Standortdaten. Nichts hochgeladen.")
         try:
             with warnings.catch_warnings():
                 warnings.simplefilter("error", getpass.GetPassWarning)
