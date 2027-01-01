@@ -1,0 +1,590 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Live-Stand von /home/fmg/prepper-dashboard nach Frankenland90/kaeswasser-lage-monitor.
+
+Standard ist der Trockenlauf: listet Dateien und Groessen, ohne Token und ohne Netzwerk.
+Upload nur mit --upload, auf den neuen Branch sync-live-20270101.
+"""
+import base64
+import getpass
+import hashlib
+import json
+import os
+import re
+import ssl
+import stat
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+import warnings
+
+SOURCE = "/home/fmg/prepper-dashboard"
+API = "https://api.github.com"
+OWNER = "Frankenland90"
+REPO_NAME = "kaeswasser-lage-monitor"
+REPO = "/repos/Frankenland90/kaeswasser-lage-monitor"
+BRANCH = "sync-live-20270101"
+TIMEOUT = 30
+MAX_FILE = 8 * 1024 * 1024
+
+CODE_EXT = {".py", ".sh", ".html", ".htm", ".js", ".css"}
+JSON_EXT = {".json"}
+
+SKIP_DIR_NAMES = {
+    "__pycache__", "secrets", "secret", "backup", "backups", "logs", "log",
+    ".git", "drohnen-tiles",
+}
+SKIP_FILE_NAMES = {
+    "config.py", "e3dc_settings.json", "pushover.cfg", "zusatzinfo.json",
+}
+SKIP_SUFFIXES = (".pyc", ".pyo", ".db", ".bak", ".cfg", ".log", ".sqlite", ".sqlite3")
+DATA_NAME = re.compile(
+    r"(^|[._-])(state|states|status|cache|history|hist|live|data|log|logs|backup|bak)([._-]|$)",
+    re.IGNORECASE,
+)
+
+SENSITIVE = re.compile(
+    r"api[_-]?key|apikey|access[_-]?key|private[_-]?key|token|passw(?:or)?d|passwort|passwd|pwd|secret|credential",
+    re.IGNORECASE,
+)
+PUSHOVER = re.compile(r"push|token|user|key", re.IGNORECASE)
+
+ASSIGNMENT = re.compile(
+    r"""(?P<name>[A-Za-z_][A-Za-z0-9_-]*)"""
+    r"""(?:\\?[\"'])?\s*(?:\]\s*)?"""
+    r"""(?P<op>===|!==|==|!=|=>|=|:)(?!=)\s*"""
+)
+ANNOTATED = re.compile(
+    r"""\b(?P<name>[A-Za-z_]\w*)\s*:\s*[A-Za-z_][\w.\[\]|, ]{0,80}?(?<![=!<>])=(?!=)\s*"""
+)
+ENV_CALL = re.compile(
+    r"""(?:os\s*\.\s*)?(?:environ\s*\.\s*get|getenv|environ\s*\.\s*setdefault)\s*\("""
+)
+REFERENCE = re.compile(r"""[A-Za-z_][\w.]*(?:\[[^\]\n]{1,120}\])?\s+or\s+""")
+
+
+class Abort(Exception):
+    pass
+
+
+class GitHubError(Abort):
+    def __init__(self, status, message):
+        super().__init__("GitHub-Fehler: HTTP " + str(status) + ": " + message)
+        self.status = status
+        self.github_message = message
+
+
+def redact(value, token):
+    try:
+        text = str(value)
+        if token:
+            text = text.replace(token, "[entfernt]")
+        return "".join(ch if ch.isprintable() else " " for ch in text)[:500]
+    except Exception:
+        return "Meldung nicht verfügbar"
+
+
+BACKTICK = chr(96)
+
+
+def literal_at(text, pos):
+    try:
+        prefix = re.match(r"""(?i)(?:fr|rf|br|rb|r|u|b|f)(?=[\"'\\])""", text[pos:pos + 3])
+        if prefix:
+            pos += len(prefix.group(0))
+        quote = None
+        for candidate in ('"""', "'''", '\\"', "\\'", '"', "'", BACKTICK):
+            if text.startswith(candidate, pos):
+                quote = candidate
+                break
+        if quote is None:
+            return None
+        start = pos + len(quote)
+        i = start
+        limit = min(len(text), start + 10000)
+        while i < limit:
+            if text.startswith(quote, i):
+                return text[start:i], i + len(quote)
+            if text[i] == chr(92) and quote[0] != chr(92):
+                i += 2
+                continue
+            if text[i] in "\r\n" and len(quote) == 1:
+                return None
+            i += 1
+        return None
+    except Exception:
+        raise Abort("Die Prüfung auf Zugangsdaten ist fehlgeschlagen. Abbruch.")
+
+
+def scan(data):
+    try:
+        text = data.decode("utf-8", errors="replace")
+        hits = set()
+
+        def add(pos, kind):
+            try:
+                hits.add((text.count("\n", 0, pos) + 1, kind))
+            except Exception:
+                raise Abort("Die Prüfung auf Zugangsdaten ist fehlgeschlagen. Abbruch.")
+
+        direct = (
+            ("GitHub-Token", re.compile(r"(?:gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{8,})")),
+            ("Privater Schlüssel", re.compile(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----")),
+            ("Bearer-Zugangsdaten", re.compile(r"""(?i)\bBearer[ \t]+[A-Za-z0-9._~+/=\-]{8,}""")),
+        )
+        for kind, pattern in direct:
+            for match in pattern.finditer(text):
+                add(match.start(), kind)
+
+        def check(name, pos, line_pos):
+            try:
+                sensitive = bool(SENSITIVE.search(name))
+                push = bool(PUSHOVER.search(name))
+                if not (sensitive or push):
+                    return
+                values = []
+                lit = literal_at(text, pos)
+                if lit is not None:
+                    value = lit[0]
+                    cursor = lit[1]
+                    for _ in range(20):
+                        nxt = re.match(r"[ \t]*(?:\+[ \t]*)?", text[cursor:cursor + 200])
+                        candidate = cursor + len(nxt.group(0))
+                        if candidate == cursor:
+                            break
+                        part = literal_at(text, candidate)
+                        if part is None:
+                            break
+                        value += part[0]
+                        cursor = part[1]
+                    values.append(value)
+                    after = re.match(r"\s*or\s+", text[cursor:cursor + 20])
+                    if after:
+                        extra = literal_at(text, cursor + after.end())
+                        if extra:
+                            values.append(extra[0])
+                else:
+                    env = ENV_CALL.match(text, pos)
+                    if env:
+                        key = literal_at(text, env.end())
+                        if key:
+                            rest = re.match(r"\s*,\s*(?:default\s*=\s*)?", text[key[1]:key[1] + 100])
+                            cursor = key[1]
+                            if rest:
+                                cursor += rest.end()
+                                default = literal_at(text, cursor)
+                                if default:
+                                    values.append(default[0])
+                            tail = text[cursor:cursor + 300]
+                            close = tail.find(")")
+                            if close >= 0:
+                                fallback = re.match(r"\s*or\s+", tail[close + 1:close + 21])
+                                if fallback:
+                                    extra = literal_at(text, cursor + close + 1 + fallback.end())
+                                    if extra:
+                                        values.append(extra[0])
+                    else:
+                        ref = REFERENCE.match(text, pos)
+                        if ref:
+                            extra = literal_at(text, ref.end())
+                            if extra:
+                                values.append(extra[0])
+                for value in values:
+                    if push and re.fullmatch(r"[A-Za-z0-9]{30}", value):
+                        add(line_pos, "Pushover-Schlüssel (30 Zeichen)")
+                    if sensitive and len(value) >= 12:
+                        add(line_pos, "API-Schlüssel, Token, Passwort oder Secret als Klartext")
+            except Exception:
+                raise Abort("Die Prüfung auf Zugangsdaten ist fehlgeschlagen. Abbruch.")
+
+        for pattern in (ASSIGNMENT, ANNOTATED):
+            for match in pattern.finditer(text):
+                name = match.group("name")
+                if SENSITIVE.search(name) or PUSHOVER.search(name):
+                    check(name, match.end(), match.start("name"))
+
+        for match in ENV_CALL.finditer(text):
+            key = literal_at(text, match.end())
+            if key and (SENSITIVE.search(key[0]) or PUSHOVER.search(key[0])):
+                rest = re.match(r"\s*,\s*(?:default\s*=\s*)?", text[key[1]:key[1] + 100])
+                if rest:
+                    check(key[0], key[1] + rest.end(), match.start())
+
+        return sorted(hits)
+    except Abort:
+        raise
+    except Exception:
+        raise Abort("Die Prüfung auf Zugangsdaten ist fehlgeschlagen. Abbruch.")
+
+
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        try:
+            return None
+        except Exception:
+            return None
+
+
+def make_opener():
+    try:
+        context = ssl.create_default_context()
+        context.check_hostname = True
+        context.verify_mode = ssl.CERT_REQUIRED
+        return urllib.request.build_opener(
+            urllib.request.HTTPSHandler(context=context), NoRedirect()
+        )
+    except Exception:
+        raise Abort("Abbruch: Die sichere TLS-Verbindung konnte nicht vorbereitet werden.")
+
+
+def git_blob(data):
+    try:
+        header = ("blob " + str(len(data)) + "\0").encode("ascii")
+        return hashlib.sha1(header + data).hexdigest()
+    except Exception:
+        raise Abort("Abbruch: Die Git-Pruefsumme konnte nicht berechnet werden.")
+
+
+def rel_parts(rel):
+    return [p for p in rel.replace("\\", "/").split("/") if p]
+
+
+def excluded_reason(rel, is_dir):
+    try:
+        parts = rel_parts(rel)
+        lower_parts = [p.lower() for p in parts]
+        if "static" in lower_parts and "drohnen-tiles" in lower_parts:
+            return "static/drohnen-tiles"
+        for part in lower_parts:
+            if part in SKIP_DIR_NAMES or part.startswith("backup") or part.endswith(".bak"):
+                return "ausgeschlossener Ordner"
+        if is_dir:
+            return None
+        name = parts[-1] if parts else ""
+        low = name.lower()
+        if low in SKIP_FILE_NAMES:
+            return "ausgeschlossene Datei"
+        if low.endswith(SKIP_SUFFIXES):
+            return "ausgeschlossene Endung"
+        if "zusatzinfo" in low and low.endswith(".json"):
+            return "Zustandsdatei"
+        ext = os.path.splitext(low)[1]
+        if ext in JSON_EXT and DATA_NAME.search(low):
+            return "Live-Daten"
+        if ext not in CODE_EXT and ext not in JSON_EXT:
+            return "kein Code"
+        return None
+    except Exception:
+        return "nicht pruefbar"
+
+
+def collect(root):
+    chosen = []
+    skipped = []
+    try:
+        if not os.path.isdir(root):
+            raise Abort("Abbruch: " + root + " ist kein Ordner.")
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+            keep_dirs = []
+            for d in sorted(dirnames):
+                full = os.path.join(dirpath, d)
+                rel = os.path.relpath(full, root)
+                if os.path.islink(full):
+                    skipped.append((rel + "/", "Symlink"))
+                    continue
+                reason = excluded_reason(rel, True)
+                if reason:
+                    skipped.append((rel + "/", reason))
+                    continue
+                keep_dirs.append(d)
+            dirnames[:] = keep_dirs
+            for name in sorted(filenames):
+                full = os.path.join(dirpath, name)
+                rel = os.path.relpath(full, root).replace(os.sep, "/")
+                try:
+                    st = os.lstat(full)
+                except OSError:
+                    skipped.append((rel, "nicht lesbar"))
+                    continue
+                if stat.S_ISLNK(st.st_mode):
+                    skipped.append((rel, "Symlink"))
+                    continue
+                if not stat.S_ISREG(st.st_mode):
+                    skipped.append((rel, "keine normale Datei"))
+                    continue
+                reason = excluded_reason(rel, False)
+                if reason:
+                    if reason != "kein Code":
+                        skipped.append((rel, reason))
+                    continue
+                if st.st_size > MAX_FILE:
+                    skipped.append((rel, "zu gross"))
+                    continue
+                try:
+                    with open(full, "rb") as fh:
+                        data = fh.read()
+                except OSError:
+                    skipped.append((rel, "nicht lesbar"))
+                    continue
+                if b"\0" in data[:4096]:
+                    skipped.append((rel, "Binaerdatei"))
+                    continue
+                try:
+                    hits = scan(data)
+                except Abort:
+                    skipped.append((rel, "Zugangsdaten-Pruefung fehlgeschlagen"))
+                    continue
+                if hits:
+                    skipped.append((rel, "moegliche Zugangsdaten"))
+                    continue
+                digest = hashlib.sha256(data).hexdigest()
+                chosen.append({"rel": rel, "size": len(data), "sha256": digest, "data": data})
+        chosen.sort(key=lambda item: item["rel"])
+        skipped.sort(key=lambda item: item[0])
+        return chosen, skipped
+    except Abort:
+        raise
+    except Exception:
+        raise Abort("Abbruch: Der Ordner konnte nicht gelesen werden.")
+
+
+def manifest_bytes(chosen):
+    try:
+        lines = ["sha256  bytes  pfad"]
+        for item in chosen:
+            lines.append(item["sha256"] + "  " + str(item["size"]) + "  " + item["rel"])
+        lines.append("")
+        return ("\n".join(lines)).encode("utf-8")
+    except Exception:
+        raise Abort("Abbruch: MANIFEST konnte nicht erzeugt werden.")
+
+
+def show_plan(chosen, skipped):
+    try:
+        print("Trockenlauf: " + SOURCE)
+        print("Ziel: " + OWNER + "/" + REPO_NAME + " Branch " + BRANCH)
+        print("Dateien: " + str(len(chosen)))
+        total = 0
+        for item in chosen:
+            total += item["size"]
+            print(str(item["size"]) + "  " + item["sha256"][:16] + "  " + item["rel"])
+        print("Summe: " + str(total) + " Bytes")
+        print("Uebersprungen: " + str(len(skipped)))
+        for rel, reason in skipped:
+            print("  " + rel + "  (" + reason + ")")
+        print("MANIFEST.txt wird beim Upload mit hochgeladen.")
+        print("Es wurde nichts hochgeladen.")
+    except Exception:
+        raise Abort("Abbruch: Die Liste konnte nicht ausgegeben werden.")
+
+
+def upload(chosen):
+    token = None
+    headers = None
+    state = {"created": False}
+    try:
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", getpass.GetPassWarning)
+                token = getpass.getpass("GitHub-Token eingeben (Eingabe bleibt unsichtbar): ")
+        except getpass.GetPassWarning:
+            raise Abort("Abbruch: Verdeckte Eingabe nicht moeglich. Bitte in einem Terminal starten.")
+        token = token.strip()
+        if not token:
+            raise Abort("Abbruch: Kein Token eingegeben.")
+        if any(ord(ch) < 33 or ord(ch) > 126 for ch in token):
+            raise Abort("Abbruch: Das Token enthaelt ungueltige Zeichen oder Leerzeichen.")
+
+        headers = {
+            "Authorization": "Bearer " + token,
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "prepper-sync-live",
+        }
+        opener = make_opener()
+
+        def request(method, path, payload=None, allow404=False):
+            req = None
+            try:
+                if path != "" and not path.startswith("/"):
+                    raise Abort("Abbruch: Unerwartetes Ziel.")
+                body = None
+                if payload is not None:
+                    body = json.dumps(payload).encode("utf-8")
+                url = API + REPO + path
+                if not url.startswith("https://api.github.com/repos/Frankenland90/kaeswasser-lage-monitor"):
+                    raise Abort("Abbruch: Unerwartetes Ziel.")
+                req = urllib.request.Request(url, data=body, headers=headers, method=method)
+                if payload is not None:
+                    req.add_header("Content-Type", "application/json")
+                with opener.open(req, timeout=TIMEOUT) as response:
+                    raw = response.read()
+                if not raw:
+                    return {}
+                return json.loads(raw.decode("utf-8"))
+            except urllib.error.HTTPError as exc:
+                try:
+                    if exc.code == 404 and allow404:
+                        return None
+                    if exc.code in (401, 403):
+                        raise Abort(
+                            "Hinweis: Der GitHub-Token ist abgelaufen oder hat keinen Zugriff auf Frankenland90/kaeswasser-lage-monitor. Nichts weiter hochgeladen."
+                        ) from None
+                    message = "keine Fehlermeldung von GitHub"
+                    try:
+                        error_data = json.loads(exc.read().decode("utf-8", errors="replace"))
+                        if isinstance(error_data, dict) and error_data.get("message"):
+                            message = redact(error_data["message"], token)
+                    except Exception:
+                        pass
+                    raise GitHubError(exc.code, message) from None
+                finally:
+                    try:
+                        exc.close()
+                    except Exception:
+                        pass
+            except urllib.error.URLError:
+                raise Abort("Abbruch: Netzwerk- oder TLS-Fehler bei der Verbindung zu GitHub.") from None
+            except (GitHubError, Abort):
+                raise
+            except Exception:
+                raise Abort("Abbruch: Zeitueberschreitung, Netzwerkfehler oder ungueltige Antwort von GitHub.") from None
+            finally:
+                req = None
+
+        try:
+            repo = request("GET", "")
+            full = ""
+            if isinstance(repo, dict):
+                full = str(repo.get("full_name") or "")
+            if full != "Frankenland90/kaeswasser-lage-monitor":
+                raise Abort("Abbruch: Das Ziel ist nicht Frankenland90/kaeswasser-lage-monitor. Nichts hochgeladen.")
+            if repo.get("private") is not True:
+                raise Abort("Abbruch: Das Ziel-Repository ist nicht als privat erkennbar. Nichts hochgeladen.")
+
+            encoded_branch = urllib.parse.quote(BRANCH, safe="")
+            exists = "Abbruch: Der Branch " + BRANCH + " existiert bereits. Nichts geaendert."
+            main_ref = request("GET", "/git/ref/heads/main")
+            main_sha = main_ref["object"]["sha"]
+            if not isinstance(main_sha, str) or not re.fullmatch(r"[0-9a-f]{40}", main_sha):
+                raise Abort("Abbruch: GitHub hat keinen gueltigen Commit fuer main geliefert.")
+            if request("GET", "/git/ref/heads/" + encoded_branch, allow404=True) is not None:
+                raise Abort(exists)
+
+            main_commit = request("GET", "/git/commits/" + main_sha)
+            base_tree = main_commit["tree"]["sha"]
+            if not isinstance(base_tree, str) or not re.fullmatch(r"[0-9a-f]{40}", base_tree):
+                raise Abort("Abbruch: GitHub hat keinen gueltigen Baum fuer main geliefert.")
+
+            files = list(chosen)
+            manifest = manifest_bytes(chosen)
+            files.append({"rel": "MANIFEST.txt", "size": len(manifest), "sha256": hashlib.sha256(manifest).hexdigest(), "data": manifest})
+
+            tree_items = []
+            for item in files:
+                blob = request("POST", "/git/blobs", {
+                    "content": base64.b64encode(item["data"]).decode("ascii"),
+                    "encoding": "base64",
+                })
+                if blob.get("sha") != git_blob(item["data"]):
+                    raise Abort("Abbruch: GitHub hat eine Datei nicht mit der erwarteten Pruefsumme bestaetigt: " + item["rel"])
+                tree_items.append({
+                    "path": item["rel"],
+                    "mode": "100644",
+                    "type": "blob",
+                    "sha": blob["sha"],
+                })
+
+            tree = request("POST", "/git/trees", {"base_tree": base_tree, "tree": tree_items})
+            tree_sha = tree.get("sha")
+            if not isinstance(tree_sha, str) or not re.fullmatch(r"[0-9a-f]{40}", tree_sha):
+                raise Abort("Abbruch: GitHub hat keinen gueltigen Baum geliefert.")
+
+            commit = request("POST", "/git/commits", {
+                "message": "Live-Stand prepper-dashboard " + BRANCH,
+                "tree": tree_sha,
+                "parents": [main_sha],
+            })
+            commit_sha = commit.get("sha")
+            if not isinstance(commit_sha, str) or not re.fullmatch(r"[0-9a-f]{40}", commit_sha):
+                raise Abort("Abbruch: GitHub hat keinen gueltigen Commit geliefert.")
+
+            try:
+                created = request("POST", "/git/refs", {"ref": "refs/heads/" + BRANCH, "sha": commit_sha})
+            except GitHubError as exc:
+                if exc.status == 422 and "already exists" in exc.github_message.lower():
+                    raise Abort(exists) from None
+                raise
+            state["created"] = True
+            if created.get("ref") != "refs/heads/" + BRANCH:
+                raise Abort("Abbruch: GitHub hat den neuen Branch nicht wie erwartet bestaetigt.")
+
+            print("OK: Live-Stand wurde hochgeladen.")
+            print("Repository: " + OWNER + "/" + REPO_NAME)
+            print("Branch: " + BRANCH)
+            print("Commit: " + redact(commit_sha, token))
+            print("Dateien: " + str(len(chosen)) + " plus MANIFEST.txt")
+            print("main wurde nicht geaendert. Es wurde kein Pull Request erstellt.")
+            return 0
+        finally:
+            request = None
+    except (KeyboardInterrupt, EOFError):
+        print("\nAbbruch durch den Benutzer.")
+        code = 1
+    except Abort as exc:
+        print(redact(exc, token))
+        code = 1
+    except Exception:
+        print("Abbruch: Unerwarteter Fehler beim Hochladen.")
+        code = 1
+    finally:
+        if headers is not None:
+            headers.clear()
+        del token
+        del headers
+
+    if state["created"]:
+        print("Hinweis: Der neue Branch " + BRANCH + " wurde bereits angelegt. Bitte auf GitHub pruefen.")
+    return code
+
+
+def main(argv):
+    try:
+        upload_mode = False
+        for arg in argv[1:]:
+            if arg == "--upload":
+                upload_mode = True
+            elif arg == "--dry-run":
+                upload_mode = False
+            else:
+                raise Abort("Abbruch: Unbekanntes Argument. Erlaubt sind --dry-run und --upload.")
+        chosen, skipped = collect(SOURCE)
+        if not chosen:
+            raise Abort("Abbruch: Keine Code-Dateien gefunden. Nichts hochgeladen.")
+        show_plan(chosen, skipped)
+        if not upload_mode:
+            print("Fuer den Upload dasselbe Skript mit --upload starten.")
+            return 0
+        print("Upload beginnt.")
+        return upload(chosen)
+    except (KeyboardInterrupt, EOFError):
+        print("\nAbbruch durch den Benutzer.")
+        return 1
+    except Abort as exc:
+        print(str(exc))
+        return 1
+    except Exception:
+        print("Abbruch: Unerwarteter Fehler.")
+        return 1
+
+
+if __name__ == "__main__":
+    try:
+        exit_code = main(sys.argv)
+    except BaseException:
+        print("Abbruch: Unerwarteter Fehler.")
+        exit_code = 1
+    sys.exit(exit_code)
