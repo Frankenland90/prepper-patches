@@ -555,9 +555,9 @@ def main(argv):
     try:
         upload_mode = False
         for arg in argv[1:]:
-            if arg == "--upload":
+            if arg in ("--upload", "upload"):
                 upload_mode = True
-            elif arg == "--dry-run":
+            elif arg in ("--dry-run", "dryrun"):
                 upload_mode = False
             else:
                 raise Abort("Abbruch: Unbekanntes Argument. Erlaubt sind --dry-run und --upload.")
