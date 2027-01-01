@@ -26,14 +26,19 @@ REPO_NAME = "kaeswasser-lage-monitor"
 REPO = "/repos/Frankenland90/kaeswasser-lage-monitor"
 BRANCH = "sync-live-20270101"
 TIMEOUT = 30
-MAX_FILE = 8 * 1024 * 1024
+MAX_FILE = 2 * 1024 * 1024
+MAX_DEPTH = 3
 
 CODE_EXT = {".py", ".sh", ".html", ".htm", ".js", ".css"}
 JSON_EXT = {".json"}
 
 SKIP_DIR_NAMES = {
     "__pycache__", "secrets", "secret", "backup", "backups", "logs", "log",
-    ".git", "drohnen-tiles",
+    ".git", "drohnen-tiles", "tiles", "tile", "map-tiles", "kacheln",
+    "venv", "env", ".env", "virtualenv", "site-packages", "dist-packages",
+    "node_modules", "data", "daten", "live", "live-data", "archive", "archives",
+    "archiv", "cache", ".cache", "state", "tmp", "temp", "mesh_inbox",
+    "mesh_inbox_bayern", "uploads", "snapshots", "recordings",
 }
 SKIP_FILE_NAMES = {
     "config.py", "e3dc_settings.json", "pushover.cfg", "zusatzinfo.json",
@@ -51,7 +56,7 @@ SENSITIVE = re.compile(
 PUSHOVER = re.compile(r"push|token|user|key", re.IGNORECASE)
 
 ASSIGNMENT = re.compile(
-    r"""(?P<name>[A-Za-z_][A-Za-z0-9_-]*)"""
+    r"""(?<![A-Za-z0-9_-])[0-9-]*(?P<name>[A-Za-z_][A-Za-z0-9_-]*)"""
     r"""(?:\\?[\"'])?\s*(?:\]\s*)?"""
     r"""(?P<op>===|!==|==|!=|=>|=|:)(?!=)\s*"""
 )
@@ -252,15 +257,32 @@ def rel_parts(rel):
     return [p for p in rel.replace("\\", "/").split("/") if p]
 
 
+def out(message):
+    try:
+        print(message, flush=True)
+    except Exception:
+        pass
+
+
 def excluded_reason(rel, is_dir):
     try:
         parts = rel_parts(rel)
         lower_parts = [p.lower() for p in parts]
         if "static" in lower_parts and "drohnen-tiles" in lower_parts:
             return "static/drohnen-tiles"
-        for part in lower_parts:
-            if part in SKIP_DIR_NAMES or part.startswith("backup") or part.endswith(".bak"):
+        dirs = lower_parts if is_dir else lower_parts[:-1]
+        for part in dirs:
+            if (
+                part in SKIP_DIR_NAMES
+                or part.startswith("backup")
+                or part.endswith(".bak")
+                or part.endswith("-tiles")
+                or part.endswith("_tiles")
+                or part.endswith("venv")
+            ):
                 return "ausgeschlossener Ordner"
+            if part.startswith("."):
+                return "versteckter Ordner"
         if is_dir:
             return None
         name = parts[-1] if parts else ""
@@ -269,6 +291,8 @@ def excluded_reason(rel, is_dir):
             return "ausgeschlossene Datei"
         if low.endswith(SKIP_SUFFIXES):
             return "ausgeschlossene Endung"
+        if low.startswith("backup"):
+            return "Backup"
         if "zusatzinfo" in low and low.endswith(".json"):
             return "Zustandsdatei"
         ext = os.path.splitext(low)[1]
@@ -287,23 +311,72 @@ def collect(root):
     try:
         if not os.path.isdir(root):
             raise Abort("Abbruch: " + root + " ist kein Ordner.")
-        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        out("Suche Dateien…")
+        root = os.path.abspath(root)
+        checked = 0
+        seen = 0
+
+        def walk_error(exc):
+            try:
+                path = getattr(exc, "filename", None)
+                if path:
+                    rel = os.path.relpath(path, root).replace(os.sep, "/")
+                else:
+                    rel = "."
+                skipped.append((rel + "/", "Ordner nicht lesbar"))
+            except Exception:
+                skipped.append((".", "Ordner nicht lesbar"))
+
+        for dirpath, dirnames, filenames in os.walk(
+            root, topdown=True, onerror=walk_error, followlinks=False
+        ):
+            base = os.path.relpath(dirpath, root)
+            depth = 0 if base == "." else len(base.split(os.sep))
+
+            def relative(name):
+                try:
+                    return name if base == "." else (base + os.sep + name).replace(os.sep, "/")
+                except Exception:
+                    raise Abort("Abbruch: Ein Dateipfad konnte nicht bestimmt werden.")
+
             keep_dirs = []
             for d in sorted(dirnames):
                 full = os.path.join(dirpath, d)
-                rel = os.path.relpath(full, root)
-                if os.path.islink(full):
-                    skipped.append((rel + "/", "Symlink"))
-                    continue
+                rel = relative(d)
                 reason = excluded_reason(rel, True)
                 if reason:
                     skipped.append((rel + "/", reason))
                     continue
+                if os.path.islink(full):
+                    skipped.append((rel + "/", "Symlink"))
+                    continue
+                if depth + 1 > MAX_DEPTH:
+                    skipped.append((rel + "/", "Ordner tiefer als " + str(MAX_DEPTH) + " Ebenen"))
+                    continue
+                if os.path.ismount(full):
+                    skipped.append((rel + "/", "anderes Dateisystem"))
+                    continue
+                if os.path.lexists(os.path.join(full, "pyvenv.cfg")):
+                    skipped.append((rel + "/", "virtuelle Python-Umgebung"))
+                    continue
                 keep_dirs.append(d)
             dirnames[:] = keep_dirs
+
             for name in sorted(filenames):
+                seen += 1
+                if seen % 50 == 0:
+                    out("Fortschritt: " + str(seen) + " Dateien angesehen, "
+                        + str(checked) + " Code-Dateien geprueft, "
+                        + str(len(chosen)) + " uebernommen")
                 full = os.path.join(dirpath, name)
-                rel = os.path.relpath(full, root).replace(os.sep, "/")
+                rel = relative(name)
+                reason = excluded_reason(rel, False)
+                if reason:
+                    skipped.append((rel, reason))
+                    continue
+                if rel == "MANIFEST.txt":
+                    skipped.append((rel, "reservierter Name"))
+                    continue
                 try:
                     st = os.lstat(full)
                 except OSError:
@@ -315,23 +388,29 @@ def collect(root):
                 if not stat.S_ISREG(st.st_mode):
                     skipped.append((rel, "keine normale Datei"))
                     continue
-                reason = excluded_reason(rel, False)
-                if reason:
-                    if reason != "kein Code":
-                        skipped.append((rel, reason))
-                    continue
                 if st.st_size > MAX_FILE:
-                    skipped.append((rel, "zu gross"))
+                    skipped.append((rel + " (" + str(st.st_size) + " Bytes)", "groesser als 2 MB"))
                     continue
                 try:
-                    with open(full, "rb") as fh:
-                        data = fh.read()
+                    fd = os.open(full, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                    with os.fdopen(fd, "rb") as fh:
+                        actual = os.fstat(fh.fileno())
+                        if not stat.S_ISREG(actual.st_mode):
+                            skipped.append((rel, "keine normale Datei"))
+                            continue
+                        data = fh.read(MAX_FILE + 1)
                 except OSError:
                     skipped.append((rel, "nicht lesbar"))
                     continue
-                if b"\0" in data[:4096]:
+                if len(data) > MAX_FILE:
+                    skipped.append((rel + " (mindestens " + str(len(data)) + " Bytes)", "groesser als 2 MB"))
+                    continue
+                if b"\0" in data:
                     skipped.append((rel, "Binaerdatei"))
                     continue
+                checked += 1
+                if len(data) >= 512 * 1024:
+                    out("Pruefe " + rel + " (" + str(len(data)) + " Bytes)…")
                 try:
                     hits = scan(data)
                 except Abort:
@@ -344,6 +423,8 @@ def collect(root):
                 chosen.append({"rel": rel, "size": len(data), "sha256": digest, "data": data})
         chosen.sort(key=lambda item: item["rel"])
         skipped.sort(key=lambda item: item[0])
+        out("Suche beendet: " + str(seen) + " Dateien angesehen, "
+            + str(checked) + " Code-Dateien geprueft.")
         return chosen, skipped
     except Abort:
         raise
@@ -362,23 +443,46 @@ def manifest_bytes(chosen):
         raise Abort("Abbruch: MANIFEST konnte nicht erzeugt werden.")
 
 
-def show_plan(chosen, skipped):
+def show_plan(chosen, skipped, upload_mode=False):
     try:
-        print("Trockenlauf: " + SOURCE)
-        print("Ziel: " + OWNER + "/" + REPO_NAME + " Branch " + BRANCH)
-        print("Dateien: " + str(len(chosen)))
-        total = 0
-        for item in chosen:
-            total += item["size"]
-            print(str(item["size"]) + "  " + item["sha256"][:16] + "  " + item["rel"])
-        print("Summe: " + str(total) + " Bytes")
-        print("Uebersprungen: " + str(len(skipped)))
+        out(("Vorbereitung Upload: " if upload_mode else "Trockenlauf: ") + SOURCE)
+        out("Ziel: " + OWNER + "/" + REPO_NAME + " Branch " + BRANCH)
+        groups = {}
         for rel, reason in skipped:
-            print("  " + rel + "  (" + reason + ")")
-        print("MANIFEST.txt wird beim Upload mit hochgeladen.")
-        print("Es wurde nichts hochgeladen.")
+            groups.setdefault(reason, []).append(rel)
+        out("=== Zusammenfassung ===")
+        total = sum(item["size"] for item in chosen)
+        out("Dateien: " + str(len(chosen)))
+        out("Gesamtgroesse: " + str(total) + " Bytes (%.2f MB)" % (total / (1024 * 1024)))
+        out("Uebersprungen: " + str(len(skipped)))
+        for reason in sorted(groups):
+            if reason == "moegliche Zugangsdaten":
+                continue
+            items = groups[reason]
+            out("  " + reason + ": " + str(len(items)))
+            limit = len(items)
+            if reason == "kein Code":
+                limit = 30
+                extensions = {}
+                for rel in items:
+                    ext = os.path.splitext(rel)[1].lower() or "(ohne Endung)"
+                    extensions[ext] = extensions.get(ext, 0) + 1
+                out("    Endungen: " + ", ".join(
+                    ext + "=" + str(count)
+                    for ext, count in sorted(extensions.items(), key=lambda x: (-x[1], x[0]))
+                ))
+            for rel in items[:limit]:
+                out("    " + rel)
+            if len(items) > limit:
+                out("    … und " + str(len(items) - limit) + " weitere Dateien")
+        credentials = groups.get("moegliche Zugangsdaten", [])
+        out("Moegliche Zugangsdaten (nicht hochgeladen): " + str(len(credentials)))
+        for rel in credentials:
+            out("    " + rel)
+        out("MANIFEST.txt wird beim Upload mit hochgeladen.")
+        out("Es wurde noch nichts hochgeladen." if upload_mode else "Es wurde nichts hochgeladen.")
     except Exception:
-        raise Abort("Abbruch: Die Liste konnte nicht ausgegeben werden.")
+        raise Abort("Abbruch: Die Zusammenfassung konnte nicht ausgegeben werden.")
 
 
 def upload(chosen):
@@ -562,11 +666,14 @@ def main(argv):
             else:
                 raise Abort("Abbruch: Unbekanntes Argument. Erlaubt sind --dry-run und --upload.")
         chosen, skipped = collect(SOURCE)
+        out("Gefundene Dateien und Groessen:")
+        for item in chosen:
+            out(str(item["size"]) + "  " + item["sha256"][:16] + "  " + item["rel"])
+        show_plan(chosen, skipped, upload_mode)
         if not chosen:
             raise Abort("Abbruch: Keine Code-Dateien gefunden. Nichts hochgeladen.")
-        show_plan(chosen, skipped)
         if not upload_mode:
-            print("Fuer den Upload dasselbe Skript mit --upload starten.")
+            print("Fuer den Upload dasselbe Skript mit upload starten.", flush=True)
             return 0
         print("Upload beginnt.")
         return upload(chosen)
